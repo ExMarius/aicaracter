@@ -22,12 +22,16 @@ def _write(text: str) -> None:
             sys.stdout.flush()
     except Exception:  # noqa: BLE001
         pass
-    try:
-        out = Path.home() / "rosubs-selftest.txt"
-        with out.open("a", encoding="utf-8") as fh:
-            fh.write(text + "\n")
-    except Exception:  # noqa: BLE001
-        pass
+    paths = []
+    exe_dir = Path(sys.executable).resolve().parent
+    paths.append(exe_dir / "selftest-report.txt")  # langa exe (in CI: radacina repo)
+    paths.append(Path.home() / "rosubs-selftest.txt")
+    for out in paths:
+        try:
+            with out.open("a", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+        except Exception:  # noqa: BLE001
+            continue
 
 
 def selftest() -> int:
