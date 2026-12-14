@@ -129,6 +129,38 @@ def test_typewriter_waits_for_complete_line():
     assert [g.text for g in ready] == [done]  # apare dintr-o data, complet
 
 
+def test_stabilizer_works_with_real_clock():
+    """Regresie: `time` neimportat facea stabilizatorul sa arunce la fiecare cadru."""
+    from ro_subs.pipeline import LineStabilizer
+
+    class G:
+        def __init__(self, text, bbox):
+            self.text, self.bbox = text, bbox
+
+    st = LineStabilizer(settle=2.5)
+    ready, seen = st.filter([G("Hello there.", (1, 2, 3, 4))])  # fara `now`
+    assert seen == 1 and len(ready) == 1
+
+
+def test_full_pipeline_on_real_capture(tmp_path):
+    """OCR + grupuri + stabilizator pe o captura reala: trebuie sa iasa traducere."""
+    import numpy as np
+    from PIL import Image
+
+    from ro_subs.ocr import OcrEngine
+    from ro_subs.pipeline import LineStabilizer, build_screen_groups
+
+    img = Image.open("tests/fixtures/genshin_dialog.png")
+    lines = OcrEngine().read(np.array(img)[:, :, ::-1].copy())
+    groups = build_screen_groups(lines, img.height)
+    assert groups, "OCR-ul nu a gasit nimic"
+    st = LineStabilizer(settle=2.5)
+    ready, seen = st.filter(groups)  # exact apelul din aplicatie
+    assert seen >= 1
+    # dialogul se termina cu punct -> gata imediat
+    assert any(len(g.text) > 20 for g in ready), [g.text for g in groups]
+
+
 def test_static_label_translates_after_settle():
     """Etichetele/meniurile fara punctuatie apar dupa 2.5s (nu niciodata)."""
     from ro_subs.pipeline import LineStabilizer
@@ -140,3 +172,39 @@ def test_static_label_translates_after_settle():
     st = LineStabilizer(settle=2.5)
     assert st.filter([G("Auto", (100, 900, 140, 920))], now=0)[0] == []
     assert st.filter([G("Auto", (100, 900, 140, 920))], now=2.6)[0]
+
+
+def test_pipeline_produces_blocks_with_stabilizer(monkeypatch):
+    """Integrare completa: OCR -> grupuri -> stabilizator -> blocuri traduse.
+
+    Regresie pentru 'nu mai apare nicio traducere': orice exceptie ascunsa in
+    stabilizator lasa ecranul gol fara sa se vada in teste.
+    """
+    import numpy as np
+    from PIL import Image
+
+    from ro_subs.ocr import OcrEngine
+    from ro_subs.pipeline import LineStabilizer, Pipeline, build_screen_groups
+    from ro_subs.translator import Translator
+
+    class FakeTranslator(Translator):
+        def __init__(self):
+            pass
+
+        def translate(self, text, source=None, target=None):
+            return "RO: " + text[:20]
+
+        def _cache_get(self, key):
+            return None
+
+        def _cache_put(self, key, val):
+            pass
+
+    img = Image.open("tests/fixtures/genshin_dialog.png")
+    lines = OcrEngine().read(np.array(img)[:, :, ::-1].copy())
+    groups = build_screen_groups(lines, img.height)
+    ready, seen = LineStabilizer(settle=2.5).filter(groups)
+    assert seen == len(groups)
+    blocks = Pipeline(FakeTranslator()).blocks_for(ready)
+    assert blocks, "pipeline gol -> nu s-ar afisa nimic pe ecran"
+    assert all(b.translation and b.rect for b in blocks)

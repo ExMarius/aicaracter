@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -13,7 +14,7 @@ from .glossary import postprocess, protect_terms, restore_terms
 from .layout import group_bbox, group_lines, group_text
 from .ocr import OcrEngine, OcrLine
 from .types import Block
-from .textutil import cache_key, clean_line, is_noise, looks_like_sentence_end, similarity
+from .textutil import cache_key, clean_line, is_noise, similarity
 from .translator import Translator, TranslateError
 
 log = logging.getLogger(__name__)

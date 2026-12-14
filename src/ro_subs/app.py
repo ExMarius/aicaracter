@@ -806,7 +806,11 @@ class RoSubsApp:
                 self._to_screen_coords(groups_all)
                 groups_all = self._drop_own_window(groups_all)
                 # jocul scrie litera cu litera: nu traducem randul pana nu e gata
-                groups, pe_ecran = self.stabilizer.filter(groups_all)
+                try:
+                    groups, pe_ecran = self.stabilizer.filter(groups_all)
+                except Exception:  # noqa: BLE001 - un bug aici nu are voie sa opreasca traducerea
+                    log.exception("stabilizator: eroare, traducem tot")
+                    groups, pe_ecran = groups_all, 0
                 if pe_ecran and not groups:
                     # textul inca se scrie; pastram traducerea anterioara pe ecran
                     self.status_var_async("Se scrie textul… (astept randul complet)")
@@ -829,7 +833,7 @@ class RoSubsApp:
                     self._idle_rounds += 1
                     self.status_var_async("Fara text pe ecran")
             except Exception as exc:  # noqa: BLE001
-                log.debug("OCR: %s", exc)
+                log.warning("OCR: %s", exc, exc_info=True)
             finally:
                 self._busy = False
             spent = time.time() - t0
