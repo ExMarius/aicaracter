@@ -39,7 +39,6 @@ from .win_util import (
     list_windows,
     monitor_rects,
     window_rect,
-    window_title,
 )
 
 log = logging.getLogger("ro_subs")
@@ -162,7 +161,10 @@ class RoSubsApp:
             proxy=cfg.proxy,
         )
         self.pipeline = Pipeline(
-            self.translator, show_original=cfg.show_original, max_groups=cfg.max_groups
+            self.translator,
+            show_original=cfg.show_original,
+            max_groups=cfg.max_groups,
+            max_new_per_frame=cfg.max_new_translations,
         )
         self.async_tr = AsyncTranslator(self.pipeline, self._on_blocks)
 
@@ -285,10 +287,14 @@ class RoSubsApp:
                 label = f"{base} ({n})"
             self.combo_sources[label] = src
             values.append(label)
-            if (
-                src.kind == self.source.kind
-                and (src.hwnd == self.source.hwnd or src.monitor == self.source.monitor)
-            ):
+            same = False
+            if src.kind == self.source.kind == "monitor":
+                same = src.monitor == self.source.monitor
+            elif src.kind == self.source.kind == "window":
+                same = src.hwnd == self.source.hwnd
+            elif src.kind == self.source.kind == "region":
+                same = True
+            if same:
                 current_label = label
         self.combo["values"] = values
         if keep_selection or not self.source_var.get():
@@ -338,10 +344,23 @@ class RoSubsApp:
         self.cfg.save()
         self.refresh_sources(keep_selection=True)
 
+    def _selection_rect(self) -> tuple[int, int, int, int]:
+        """Zona in care se poate desena cu F7: monitorul ales sau tot desktopul."""
+        mons = monitor_rects()
+        if self.source.kind == "monitor" and mons:
+            idx = max(0, min(self.source.monitor - 1, len(mons) - 1))
+            return mons[idx]
+        if mons:
+            x0 = min(m[0] for m in mons)
+            y0 = min(m[1] for m in mons)
+            x1 = max(m[0] + m[2] for m in mons)
+            y1 = max(m[1] + m[3] for m in mons)
+            return (x0, y0, x1 - x0, y1 - y0)
+        return (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+
     def select_region(self) -> None:
-        box = RegionSelector(
-            self.root, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        ).run()
+        rect = self._selection_rect()
+        box = RegionSelector(self.root, *rect).run()
         if not box:
             return
         self.region = Region(*box)

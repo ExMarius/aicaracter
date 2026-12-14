@@ -57,6 +57,8 @@ def wrap(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str
 # Traduceri de referinta pentru capturile demo (modul --offline, fara internet).
 SAMPLE_RO = {
     "The Pyro Gnosis...": "Gnosisul Pyro...",
+    "Archon Quest": "Misiunea Arhonului",
+    "Domain": "Domeniu",
     "It is the only one of the seven Gnoses whose whereabouts are unknown. And reportedly, you were the last to see it.":
         "Este singurul dintre cei șapte Gnozi despre care nu se știe unde se află. Și se spune că tu ai fost ultimul care l-a văzut.",
     "I... um...": "Eu... ăă...",

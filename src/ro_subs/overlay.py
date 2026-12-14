@@ -231,31 +231,50 @@ class Overlay:
 
 
 class RegionSelector:
-    """Peste tot ecranul: tragi un dreptunghi. Rezultatul e in coordonate fizice."""
+    """Trage un dreptunghi peste ecran. Rezultatul e in pixeli fizici.
 
-    def __init__(self, root: tk.Tk, screen_width: int, screen_height: int):
+    rect = (x, y, width, height): monitorul ales (sau tot desktopul virtual).
+    """
+
+    def __init__(self, root: tk.Tk, x: int = 0, y: int = 0, width: int | None = None,
+                 height: int | None = None):
         self.root = root
-        self.sw, self.sh = screen_width, screen_height
+        self.x = x
+        self.y = y
+        self.sw = width or root.winfo_screenwidth()
+        self.sh = height or root.winfo_screenheight()
         self.result: tuple[int, int, int, int] | None = None
+
+    def _place(self, sel: tk.Toplevel) -> None:
+        if IS_WINDOWS and (self.x < 0 or self.y < 0):
+            try:
+                user32 = ctypes.windll.user32
+                hwnd = user32.GetParent(sel.winfo_id()) or sel.winfo_id()
+                # SetWindowPos: x, y pot fi negative (monitor la stanga/sus)
+                user32.SetWindowPos(hwnd, 0, self.x, self.y, self.sw, self.sh, 0x0040)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        sel.geometry(f"{self.sw}x{self.sh}+{self.x}+{self.y}")
 
     def run(self) -> tuple[int, int, int, int] | None:
         sel = tk.Toplevel(self.root)
         sel.overrideredirect(True)
-        sel.geometry(f"{self.sw}x{self.sh}+0+0")
         sel.attributes("-topmost", True)
-        sel.configure(bg="#101418", cursor="crosshair")
+        sel.configure(bg="#101418")
         try:
-            sel.attributes("-alpha", 0.45)
+            sel.attributes("-alpha", 0.55)
         except tk.TclError:
             pass
+        self._place(sel)
 
         canvas = tk.Canvas(sel, bg="#101418", highlightthickness=0, cursor="crosshair")
         canvas.pack(fill="both", expand=True)
         canvas.create_text(
             self.sw // 2,
-            40,
-            text="Trage un dreptunghi peste zona de text (dialog).\n"
-            "Enter = confirma zona intregii ferestre, Esc = anuleaza.",
+            44,
+            text="Trage un dreptunghi peste zona dorita.\n"
+            "Enter = tot ecranul afisat aici, Esc = anuleaza.",
             fill="#ffffff",
             font=("Segoe UI", 16, "bold"),
             justify="center",
@@ -276,16 +295,20 @@ class RegionSelector:
                 canvas.coords(state["rect"], state["x0"], state["y0"], e.x, e.y)
 
         def on_release(e):
-            x1, y1 = state["x0"], state["y0"]
-            x2, y2 = e.x, e.y
+            x1, y1, x2, y2 = state["x0"], state["y0"], e.x, e.y
             if abs(x2 - x1) < 40 or abs(y2 - y1) < 20:
-                self.result = (0, 0, self.sw, self.sh)  # prea mic -> tot ecranul
+                self.result = (self.x, self.y, self.sw, self.sh)
             else:
-                self.result = (min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
+                self.result = (
+                    self.x + min(x1, x2),
+                    self.y + min(y1, y2),
+                    abs(x2 - x1),
+                    abs(y2 - y1),
+                )
             sel.destroy()
 
         def confirm(_=None):
-            self.result = (0, 0, self.sw, self.sh)
+            self.result = (self.x, self.y, self.sw, self.sh)
             sel.destroy()
 
         def cancel(_=None):
@@ -297,6 +320,8 @@ class RegionSelector:
         canvas.bind("<ButtonRelease-1>", on_release)
         sel.bind("<Return>", confirm)
         sel.bind("<Escape>", cancel)
+        sel.bind("<Button-3>", cancel)
+        sel.grab_set()
         sel.focus_force()
         self.root.wait_window(sel)
         return self.result

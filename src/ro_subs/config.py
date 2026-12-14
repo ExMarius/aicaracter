@@ -45,7 +45,8 @@ class Config:
     source_lang: str = "en"
     target_lang: str = "ro"
     proxy: str | None = None
-    max_groups: int = 3
+    max_groups: int = 5
+    max_new_translations: int = 3   # cate texte noi traducem pe cadru (restul din cache)
     # hotkeys (virtual key codes Windows)
     toggle_key: int = 0x77         # F8
     region_key: int = 0x76         # F7

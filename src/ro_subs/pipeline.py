@@ -91,12 +91,14 @@ class Pipeline:
         show_original: bool = False,
         min_group_score: float = 0.5,
         max_groups: int = 5,
+        max_new_per_frame: int = 3,
     ):
         self.ocr = OcrEngine()
         self.translator = translator
         self.show_original = show_original
         self.min_group_score = min_group_score
         self.max_groups = max_groups
+        self.max_new_per_frame = max_new_per_frame
 
     # ------------------------------------------------------------------ ocr
     def read(self, frame_bgr: np.ndarray) -> list[OcrLine]:
@@ -124,7 +126,7 @@ class Pipeline:
         for grp in groups[: self.max_groups]:
             protected, _ = protect_terms(grp.text)
             cached = self.translator._cache_get(cache_key(protected)) is not None
-            if not cached and translated >= 3:
+            if not cached and translated >= self.max_new_per_frame:
                 break
             tr = self.translate_group(grp.text)
             if not tr:

@@ -1,100 +1,95 @@
-# aicaracter -> RoSubs
+# RoSubs — traducere live EN ➜ RO (Genshin Impact și orice alt joc pe PC)
 
-Traducere live **engleză ➜ română** pentru jocuri pe PC. Gândit pentru **Genshin Impact**,
-dar merge cu orice joc în care textul apare pe ecran și nu poate fi copiat.
+Citește tot ce apare pe ecran, traduce în română și afișează un panou peste joc.
+Jocul rămâne nemodificat — aplicația doar „privește” ecranul.
 
 ![previzualizare](docs/overlay_preview.png)
 
-Ce face:
+## Pornire fără nicio instalare (recomandat)
 
-1. **citește ecranul** ~o dată pe secundă (OCR cu PP-OCRv6, rulat local, offline);
-2. **găsește dialogurile** — lipește rândurile unui text, detectează numele vorbitorului
-   și variantele de răspuns (`The Pyro Gnosis...`);
-3. **traduce în română** prin Google Translate, cu un dicționar care păstrează numele
-   proprii (`Anastasya`, `Snezhnaya`, `Gnosis`...);
-4. **afișează subtitrarea** într-un panou semi-transparent peste joc, fără să închizi jocul.
+1. Intră la **[Releases ➜ `latest` ➜ `RoSubs.exe`](https://github.com/ExMarius/aicaracter/releases/latest)** și descarcă fișierul (~120 MB).
+2. Pune-l oriunde (ex. pe Desktop) și **dublu-click**. Gata.
+   - Windows poate afișa „Windows protected your PC” la primul start (SmartScreen, pentru că fișierul nu e semnat): **More info ➜ Run anyway**.
+3. În fereastra RoSubs alegi **ce traduc** din listă:
+   - **Monitor 1 / Monitor 2 …** → traduce tot ce apare pe monitorul respectiv;
+   - **🪟 Genshin Impact** → traduce doar fereastra jocului și o urmărește dacă o muți pe alt monitor;
+   - **Zona aleasă** → doar dreptunghiul trasat cu **F7** (bun pentru caseta de dialog).
+4. `↻` reîmprospătează lista de aplicații dacă pornești jocul după RoSubs.
 
----
+> Funcționează și cu alte jocuri / aplicații: orice fereastră din listă sau orice monitor.
 
-## Instalare (Windows, o singură dată)
+### Taste
 
-Ai nevoie de **Python 3.10+** ([python.org](https://www.python.org/downloads/windows/) —
-la instalare bifează *„Add python.exe to PATH”*).
-
-1. Dublu-click pe **`install.bat`** → creează `.venv` și instalează pachetele (2–5 min).
-2. Pornește **Genshin Impact**.
-3. Dublu-click pe **`start.bat`** → apare o fereastră mică „RoSubs” și panoul de subtitrări.
-
-Prima rulare durează puțin mai mult (se încarcă modelul OCR, ~30 MB, inclus în pachet).
-
-## Cum îl folosești
-
-| Acțiune | Cum |
+| Tastă | Ce face |
 |---|---|
-| Panou de subtitrări | apare automat jos, când există dialog |
-| Să alegi zona dialogului (recomandat prima dată) | **F7**, apoi tragi dreptunghi peste caseta de text; **Enter** = tot ecranul |
-| Panou de subtitrări manual on/off | **F6** |
-| Pauză / reluare | **F8** |
-| Ieșire | **Ctrl+Esc** sau butonul *Ieșire* |
+| **F7** | tragi dreptunghiul zonei de tradus (Enter = tot monitorul, Esc = anulează) |
+| **F6** | arată/ascunde panoul de traducere |
+| **F8** | pauză / reluare |
+| **Ctrl + Esc** | ieșire |
 
-Setările se salvează în `%APPDATA%\RoSubsGenshin\config.json` (poți edita mărimea
-fontului, intervalul de captură etc.). Traducerile deja făcute se păstrează în
-`subs_cache.sqlite`, deci repetarea aceluiași text e instant.
+### Setări utile (fereastra RoSubs)
+
+- **Urmează jocul automat** — dacă pornești Genshin după aplicație, o alege singură.
+- **Arată și textul original** — bifează dacă vrei engleza sub traducere (implicit: doar română, mai lizibil).
+- **Tot ecranul** — revii de la o zonă la monitorul întreg.
+- Setările se salvează în `%APPDATA%\RoSubsGenshin\config.json` (font, interval, opacitate).
+  Textul deja tradus e ținut în `subs_cache.sqlite` → a doua oară apare instant.
 
 ## Sfaturi pentru Genshin
 
-- **Setări ➜ Grafică ➜ Mod afișare: Fereastră completă (borderless)**, nu „Fullscreen”.
-  Așa panoul rămâne deasupra jocului. Alternativ, creează o scurtătură către
-  `GenshinImpact.exe` cu argumentele `-popupwindow -screen-fullscreen 0`.
-- Dacă vrei text **cât mai mare** și fără suprapunere: **F7** și selectează doar
-  banda cu dialogul (cea de jos).
-- Jocul rămâne 100% nemodificat — nu ești banabil pentru asta; aplicația doar
-  „privește” ecranul, ca un program de captură video.
-- În meniuri, unde textul e împrăștiat, OCR-ul prinde mai ales zona aleasă cu **F7**.
+- **Setări ➜ Grafică ➜ Mod afișare: Fereastră completă (borderless)**, nu „Fullscreen” —
+  altfel Windows ascunde panoul sub joc.
+  Alternativ, o scurtătură către `GenshinImpact.exe` cu `-popupwindow -screen-fullscreen 0`.
+- Pentru conversații, alege cu **F7** doar banda de dialog: OCR-ul e mai rapid și
+  traducerea mai curată. Pentru meniuri/inventar, alege tot monitorul.
+- Numerele de pe ecran, UID-ul și iconițele sunt ignorate automat.
+- Numele proprii (Anastasya, Snezhnaya, Gnosis, Statuia celor Șapte…) nu sunt
+  „stricate” de traducere — sunt protejate cu un dicționar în `src/ro_subs/glossary.py`.
 
-## Structura proiectului
-
-```
-src/ro_subs/
-  app.py         aplicatia (fereastra de control + fire de executie)
-  capture.py     captura de ecran (mss)
-  ocr.py         OCR RapidOCR (PP-OCRv6 local)
-  layout.py      grupare randuri -> dialoguri
-  pipeline.py    OCR -> grupuri -> traducere asincrona
-  translator.py  Google Translate + cache SQLite
-  glossary.py    dictionar termeni Genshin (nume proprii, meniuri)
-  overlay.py     panoul de subtitrari + selectarea zonei (tkinter)
-  win_util.py    fereastra jocului, hotkeys globale (Windows)
-  preview.py     test offline pe o captura: scrie JSON + imagine
-tests/           teste unitare + captura demo
-```
-
-### Rulare din sursă (developeri)
+## Dacă vrei din sursă (dezvoltare)
 
 ```bash
 python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt      # Windows
-.venv/bin/pip install -r requirements.txt          # Linux/macOS
+.venv\Scripts\pip install -r requirements.txt     # Windows
+.venv/bin/pip install -r requirements.txt         # Linux/macOS
 
-python -m ro_subs.app            # din folderul src/
-python -m pytest tests -q        # teste
+cd src && python -m ro_subs.app --list            # ce monitoare / aplicații vede
+python -m ro_subs.app --quick                     # pornire fără fereastra de configurare
+python -m pytest tests -q                         # teste
 ```
 
-Pe Linux/macOS merge totul în afară de click-through și urmărirea ferestrei jocului
-(overlay-ul apare, dar fără click-through). Pentru o probă rapidă fără joc:
+Probă fără joc, pe o captură de ecran (scrie JSON + imaginea cu traducerea):
 
 ```bash
 python -m ro_subs.preview --image tests/fixtures/genshin_dialog.png --out out/preview --offline
+python -m ro_subs.preview --image captura.png --out out/x --whole      # tot ecranul
 ```
 
-Scrie `out/preview/preview.json` (text recunoscut + traducere) și
-`out/preview/overlay_preview.png` (cum arată subtitrarea peste joc).
+### Structura
 
-## Limitări cunoscute
+```
+src/ro_subs/
+  app.py         fereastra de control + firele de captura/OCR (surse: monitor / fereastra / zona)
+  capture.py     captura de ecran (mss, DXGI pe Windows)
+  ocr.py         OCR RapidOCR (PP-OCRv6, local, fara internet)
+  pipeline.py    grupare randuri -> dialoguri + traducere asincrona, cu cache
+  layout.py      lipirea randurilor in blocuri
+  translator.py  Google Translate + cache SQLite
+  glossary.py    termeni Genshin EN->RO (nume proprii protejate)
+  overlay.py     panoul de traducere + selectarea zonei (tkinter, click-through)
+  win_util.py    monitoare, liste de ferestre, hotkeys globale, focus
+  preview.py     test offline pe o captura (JSON + PNG)
+tests/           teste unitare + captura demo
+.github/workflows/build-exe.yml   construieste RoSubs.exe la fiecare push
+```
 
-- Google Translate poate fi instabil fără internet stabil sau pe IP-uri partajate;
-  aplicația reîncearcă de 3 ori și păstrează ultima subtitrare bună în cache.
-- OCR-ul are nevoie de text clar; la rezoluții mici sub 900p crește rata de erori
-  (crește `process_scale` la `1.0` în config).
-- Panoul acoperă partea de jos a ecranului; dacă îți acoperă ceva important, mută-l
-  schimbând `overlay_bottom_margin` / `overlay_width_ratio` în config.
+## Limitări
+
+- Traducerea online (Google Translate) are nevoie de internet; fără net vezi
+  ultimele traduceri din cache.
+- Pe texte foarte mici (sub ~14px reali) crește rata de erori OCR — mărește
+  `process_scale` la `1.0` în config sau alege o zonă mai mică.
+- Panoul acoperă partea de jos; mărește/scade `overlay_bottom_margin`,
+  `overlay_width_ratio`, `font_size` în config.
+- macOS/Linux: merge preview-ul și pipeline-ul; click-through și urmărirea
+  ferestrei sunt doar pe Windows.
