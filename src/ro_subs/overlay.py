@@ -81,7 +81,12 @@ def _make_colorkey_transparent(window: tk.Misc, color: str) -> bool:
         WS_EX_LAYERED = 0x00080000
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED)
-        return bool(user32.SetLayeredWindowAttributes(hwnd, colorkey, 0, 0x00000001))
+        # LWA_COLORKEY=1 (transparent doar peste `bg`), alpha=255 pentru rest
+        ok = bool(user32.SetLayeredWindowAttributes(hwnd, colorkey, 255, 0x00000001))
+        if ok:
+            # reimprospatam stilul ca Windows sa aplice transparenta
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0027)  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
+        return ok
     except Exception as exc:  # noqa: BLE001
         log.debug("transparenta pe pixeli indisponibila: %s", exc)
         return False
@@ -149,7 +154,9 @@ class Overlay:
                 pass
 
         family = font_family or self._pick_font()
-        self.f_ro = tkfont.Font(family=family, size=17, weight="bold")
+        self.base_font_size = 17
+        self._cur_size = None
+        self.f_ro = tkfont.Font(family=family, size=self.base_font_size, weight="bold")
         self.f_speaker = tkfont.Font(family=family, size=13, weight="bold")
         self.f_small = tkfont.Font(family=family, size=11)
 
@@ -178,7 +185,13 @@ class Overlay:
             try:
                 self.top.attributes("-topmost", True)
                 self.top.lift()
-            except tk.TclError:
+                if IS_WINDOWS:
+                    user32 = ctypes.windll.user32
+                    hwnd = user32.GetParent(self.top.winfo_id()) or self.top.winfo_id()
+                    HWND_TOPMOST = -1
+                    SWP = 0x0001 | 0x0002 | 0x0010  # NOSIZE|NOMOVE|NOACTIVATE
+                    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP)
+            except Exception:  # noqa: BLE001
                 pass
         try:
             self.root.after(1200, self._keep_on_top)
@@ -187,6 +200,7 @@ class Overlay:
 
     def set_font_size(self, size: int) -> None:
         size = max(10, int(size))
+        self.base_font_size = size
         try:
             self.f_ro.configure(size=size)
             self.f_speaker.configure(size=max(9, size - 3))
@@ -220,21 +234,22 @@ class Overlay:
         show_original: bool = False,
         mirror: bool = False,
     ) -> None:
+        """`mirror`: aplicatia vede captura oglindita (DXGI) si a corectat deja
+        coordonatele; aici doar desenam normal (parametru pastrat pentru API)."""
         key = (
             tuple(
                 (b.speaker, b.translation, b.choice, b.rect, b.original if show_original else "")
                 for b in blocks
             ),
-            show_original, mirror, self.mode,
+            show_original, self.mode,
         )
         if self.canvas is None or key == self._last_key:
             return
         self._last_key = key
 
         self.canvas.delete("all")
-        for b in blocks:
-            if not b.rect or not b.translation:
-                continue
+        # desenam de sus in jos, ca blocurile care se suprapun sa arate bine
+        for b in sorted((b for b in blocks if b.rect and b.translation), key=lambda b: b.rect[1]):
             self._draw_block(b, show_original=show_original)
 
     def _box_color(self) -> str:
@@ -248,24 +263,55 @@ class Overlay:
         y1 -= self.y
         x2 -= self.x
         y2 -= self.y
-        w = max(120, x2 - x1)
+
+        orig_w = max(90, x2 - x1)
+        orig_h = max(18, y2 - y1)
+        # fontul se potriveste pe inaltimea textului original (ca sa "intre" in loc)
+        base = self.base_font_size
+        est_size = max(9, int(orig_h * 0.62))
+        size = min(base, est_size)
+        if size != getattr(self, "_cur_size", None):
+            self._cur_size = size
+            try:
+                self.f_ro.configure(size=size)
+                self.f_speaker.configure(size=max(8, size - 3))
+                self.f_small.configure(size=max(7, size - 4))
+            except tk.TclError:
+                pass
 
         text = ("▸ " if b.choice else "") + b.translation
-        pad_x, pad_y = 8, 4
-        lines = self._wrap(text, w - 2 * pad_x, self.f_ro)
-        line_h = self.f_ro.metrics("linespace") + 2
+        pad_x, pad_y = 7, 3
+        lines = self._wrap(text, int(orig_w * 1.6), self.f_ro)
+        line_h = self.f_ro.metrics("linespace") + 1
+        box_w = min(
+            int(max(orig_w, max(self.f_ro.measure(ln) for ln in lines) + 2 * pad_x)),
+            int(self.width * 0.9),
+        )
         box_h = len(lines) * line_h + 2 * pad_y
         if b.speaker:
             box_h += self.f_speaker.metrics("linespace")
         if show_original:
             box_h += self.f_small.metrics("linespace")
 
-        x, y = x1 - 4, y1 - 3
         if self.mode == "in-place":
-            box_h = max(box_h, y2 - y1 + 6)
+            box_w = orig_w
+            box_h = max(box_h, orig_h + 4)
 
-        # cutia are EXACT culoarea de fundal -> este "gaura" transparenta cu text
-        self.canvas.create_rectangle(x, y, x + w, y + box_h, fill=self.bg, outline=FG_BORDER)
+        # centrat pe text (orizontal), deasupra lui; daca nu incape sus,
+        # il asezam peste text (mereu in interiorul ecranului)
+        cx = (x1 + x2) // 2
+        x = cx - box_w // 2
+        x = max(2, min(x, self.width - box_w - 2))
+        if self.mode == "in-place":
+            y = y1 - 2
+        else:
+            y = y1 - box_h - 2
+            if y < 2:
+                y = min(y1 - 2, self.height - box_h - 2)
+        y = max(2, min(y, self.height - box_h - 2))
+
+        # cutia are EXACT culoarea de fundal -> "gaura" transparenta cu text
+        self.canvas.create_rectangle(x, y, x + box_w, y + box_h, fill=self.bg, outline=FG_BORDER)
         ty = y + pad_y
         if b.speaker:
             self.canvas.create_text(

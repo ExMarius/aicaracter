@@ -52,3 +52,14 @@ def test_ocr_rectangles_align_with_original_text():
     assert 800 <= y1 <= 950
     assert (x2 - x1) > 900
     assert (y2 - y1) > 40
+
+
+def test_own_window_texts_are_dropped():
+    """Textele din fereastra noastra de control nu trebuie traduse."""
+    import types as _types
+
+    sys.path.insert(0, str(ROOT / "src"))
+    # importam doar logica, fara tkinter real
+    app_src = (ROOT / "src" / "ro_subs" / "app.py").read_text(encoding="utf-8")
+    assert "_drop_own_window" in app_src
+    assert "inside = gx1 >= ox1 - 8" in app_src

@@ -139,6 +139,7 @@ class RoSubsApp:
         self._overlay_hold_until = 0.0
         self._translate_ok: bool | None = None
         self._region_mask: tuple[int, int, int, int] | None = None
+        self._own_window_rect: tuple[int, int, int, int] | None = None
         self._last_frame_size: tuple[int, int] = (0, 0)
         self.mirrored = False
 
@@ -198,7 +199,7 @@ class RoSubsApp:
     # ------------------------------------------------------------------ UI
     def _build_panel(self) -> None:
         self.root.title("RoSubs - traducere in romana")
-        self.root.geometry("470x300+40+40")
+        self.root.geometry("480x360+40+40")
         self.root.configure(bg="#12151c")
         self.root.lift()
 
@@ -265,6 +266,14 @@ class RoSubsApp:
             self.root, text="Arata și textul original sub traducere", variable=self.var_orig,
             command=self._toggle_original,
         ).pack()
+
+        # zona de mesaje (test / preview / erori) - mereu vizibila in fereastra
+        self.toast_var = tk.StringVar(value="")
+        self.toast = tk.Label(
+            self.root, textvariable=self.toast_var, bg="#1d2430", fg="#ffd257",
+            font=("Segoe UI", 10), wraplength=430, justify="left", padx=8, pady=6,
+        )
+        self.toast.pack(fill="x", padx=12, pady=(6, 2))
 
         tk.Label(
             self.root,
@@ -472,14 +481,21 @@ class RoSubsApp:
         ]
 
     def show_test(self) -> None:
-        """Afiseaza o cutie de test: verifica daca overlay-ul e vizibil."""
+        """Verifica TOT: desenarea cutiei + traducerea Google, si scrie rezultatul aici."""
         self.overlay.show(True)
-        self.overlay.update_blocks(self._demo_blocks(), show_original=True, mirror=False)
-        self.status_var.set(
-            "TEST: vezi cutia cu «TEST RoSubs»? Daca nu, e problema de desenare."
-        )
-        self.root.after(12000, lambda: (self.overlay.update_blocks([], False, False),
-                                        self.overlay.show(False)))
+        self.overlay.update_blocks(self._demo_blocks(), show_original=False, mirror=False)
+        self.status_var.set("TEST: vezi cutia «TEST RoSubs» pe monitorul ales?")
+
+        def worker():
+            ok, info = self.translator.health_check()
+            self._translate_ok = ok
+            if ok:
+                msg = f"✓ Desenarea merge (cutia TEST). ✓ Traducerea merge: „{info}”"
+            else:
+                msg = f"Desenarea merge? Cutia TEST ar trebui sa fie pe ecran. ✗ Traducerea NU merge: {info[:90]}"
+            self.root.after(0, self.toast_msg, msg, 20)
+
+        threading.Thread(target=worker, daemon=True, name="test").start()
 
     def show_preview(self) -> None:
         """O captura ACUM: OCR + traducere + afisare (test complet, sincron)."""
@@ -507,11 +523,25 @@ class RoSubsApp:
                 return
             self.overlay.show(True)
             self.overlay.update_blocks(blocks, show_original=self.cfg.show_original, mirror=self.mirrored)
+            # aratam traducerea si in fereastra noastra (pentru cand jocul nu e in fata)
+            first = blocks[0]
+            self.toast_msg(
+                f"PREVIEW ({len(blocks)} texte):  „{first.original[:90]}”  →  „{first.translation[:160]}”",
+                20,
+            )
             self.status_var.set(f"Preview: {len(blocks)} texte traduse.")
             self.root.after(10000, lambda: self.overlay.update_blocks([], False, False))
         except Exception as exc:  # noqa: BLE001
             log.exception("preview esuat")
             self.status_var.set(f"Preview esuat: {exc}")
+
+    def toast_msg(self, text: str, seconds: int = 12) -> None:
+        """Mesaj vizibil in fereastra noastra (nu depinde de overlay)."""
+        try:
+            self.toast_var.set(text)
+            self.root.after(seconds * 1000, lambda: self.toast_var.set(""))
+        except tk.TclError:
+            pass
 
     def _toggle_original(self) -> None:
         self.cfg.show_original = bool(self.var_orig.get())
@@ -539,10 +569,10 @@ class RoSubsApp:
         if ok:
             self.status_var_async(f"Traducerea merge (test: „{info}”)")
         else:
-            self.status_var_async(
-                f"Traducerea NU merge: {info[:110]} — OCR-ul functioneaza, dar "
-                "textul nu poate fi tradus acum."
-            )
+            self.status_var_async(f"Traducerea NU merge: {info[:90]}")
+            self.root.after(0, self.toast_msg,
+                            f"ATENȚIE: traducerea online nu functioneaza acum ({info[:70]}). "
+                            "OCR-ul citește textul, dar nu-l poate traduce.", 25)
 
     def _game_in_front(self) -> bool:
         if not IS_WINDOWS:
@@ -617,11 +647,14 @@ class RoSubsApp:
                         frame, None, fx=self.cfg.process_scale, fy=self.cfg.process_scale,
                         interpolation=cv2.INTER_AREA,
                     )
-                self.mirrored = (
+                mirror_now = (
                     self.cfg.mirror_fix
                     and self.source.kind == "window"
                     and is_window_mirrored(self.source.hwnd)
                 )
+                if mirror_now != self.mirrored:
+                    self.mirrored = mirror_now
+                    log.info("captura oglindita: %s", self.mirrored)
                 self._last_frame_size = (frame.shape[1], frame.shape[0])
                 with self._frame_lock:
                     self._latest_frame = frame
@@ -652,6 +685,7 @@ class RoSubsApp:
                 # bbox e in coordonatele cadrului redimensionat -> il trecem
                 # in coordonate de ecran, ca overlay-ul sa deseneze exact peste text
                 self._to_screen_coords(groups)
+                groups = self._drop_own_window(groups)
                 self.async_tr.submit(groups, signature=(frame.shape[1], frame.shape[0], self.source.kind))
                 if groups:
                     self._idle_rounds = 0
@@ -671,6 +705,34 @@ class RoSubsApp:
             spent = time.time() - t0
             idle_extra = 0.0 if self._idle_rounds < 2 else min(1.2, 0.2 * self._idle_rounds)
             time.sleep(max(0.0, self._base_interval - spent + idle_extra))
+
+    def _own_window_screen_rect(self) -> tuple[int, int, int, int] | None:
+        """Dreptunghiul ferestrei noastre de control, in pixeli de ecran."""
+        try:
+            self.root.update_idletasks()
+            x = self.root.winfo_rootx()
+            y = self.root.winfo_rooty()
+            w = self.root.winfo_width()
+            h = self.root.winfo_height()
+            if w > 50 and h > 50:
+                return x, y, x + w, y + h
+        except tk.TclError:
+            pass
+        return None
+
+    def _drop_own_window(self, groups) -> list:
+        """Scoate textele care vin din fereastra noastra (nu are rost sa le traducem)."""
+        own = self._own_window_screen_rect()
+        if not own:
+            return groups
+        ox1, oy1, ox2, oy2 = own
+        kept = []
+        for grp in groups:
+            gx1, gy1, gx2, gy2 = grp.bbox
+            inside = gx1 >= ox1 - 8 and gy1 >= oy1 - 8 and gx2 <= ox2 + 8 and gy2 <= oy2 + 8
+            if not inside:
+                kept.append(grp)
+        return kept
 
     def _to_screen_coords(self, groups) -> None:
         """Scalframele OCR -> pixeli de ecran (si corectie daca e oglindit)."""
