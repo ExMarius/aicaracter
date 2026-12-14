@@ -29,6 +29,8 @@ class TextGroup:
     bbox: tuple[int, int, int, int]
     speaker: str = ""
     choice: bool = False
+    # unde se afla numele vorbitorului (ca traducerea sa NU-l acopere)
+    speaker_rect: tuple[int, int, int, int] | None = None
 
 
 def _is_speaker_candidate(text: str) -> bool:
@@ -75,6 +77,7 @@ def build_groups(lines: list[OcrLine], frame_height: int) -> list[TextGroup]:
             h = max(1, grp.bbox[3] - grp.bbox[1])
             if -2 <= gap <= h * 5 and not below.speaker:
                 below.speaker = grp.text
+                below.speaker_rect = grp.bbox
                 grp.text = ""
     groups = [g for g in groups if g.text.strip()]
     for grp in groups:
@@ -163,6 +166,7 @@ class Pipeline:
                     choice=grp.choice,
                     y=grp.bbox[1],
                     rect=grp.bbox,
+                    speaker_rect=grp.speaker_rect,
                 )
             )
         return blocks
@@ -192,11 +196,16 @@ def build_screen_groups(
         # dar pastram dreptunghiul complet (inclusiv numele) pentru plasare
         full_bbox = group_bbox(g)
         speaker = ""
+        speaker_rect = None
         if len(g) >= 2 and _is_speaker_candidate(g[0].text):
             speaker = clean_line(g[0].text)
+            first = g[0]
+            speaker_rect = (first.x1, first.y1, first.x2, first.y2)
             g = g[1:]
             text = group_text(g)
-        grp = TextGroup(lines=g, text=text, bbox=full_bbox, speaker=speaker)
+        grp = TextGroup(
+            lines=g, text=text, bbox=full_bbox, speaker=speaker, speaker_rect=speaker_rect
+        )
         if _CHOICE_RE.match(text) and len(text) < 90:
             grp.choice = True
         out.append(grp)
@@ -267,11 +276,11 @@ class LineStabilizer:
       - randul e gata imediat daca se termina cu punct/semn de punctuatie;
       - numele scurte (deasupra NPC-urilor: "Anastasya", "Paimon") sunt gata
         imediat - nu au cum sa fie "scrise litera cu litera" si sunt cerute des;
-      - restul: asteptam `settle` secunde de nemiscare, dar NICIODATA mai mult
-        de `hard_limit` (altfel un text fara punctuatie nu s-ar traduce niciodata).
+      - daca textul s-a oprit din schimbat 0.7s, e gata (jocul a terminat de scris);
+      - oricum, nimic nu asteapta mai mult de 1.2s.
     """
 
-    def __init__(self, settle: float = 2.5, hard_limit: float = 2.5):
+    def __init__(self, settle: float = 0.4, hard_limit: float = 0.9):
         self.settle = settle
         self.hard_limit = max(hard_limit, settle)
         self._entries: list[dict] = []
@@ -301,11 +310,13 @@ class LineStabilizer:
                     e["since"] = now
                 e["rect"] = grp.bbox
             entries.append(e)
-            if looks_complete(grp.text) or is_label(grp.text):
+            # gata imediat daca: are punct final / e nume scurt / nu s-a mai
+            # schimbat 0.8s (jocul a terminat de scris) / a trecut limita dura
+            still = now - e["since"]
+            if looks_complete(grp.text) or is_label(grp.text) or still >= self.settle:
                 ready.append(grp)
-            elif (now - e["since"]) >= self.settle:
-                if (now - e["since"]) > self.hard_limit * 3:
-                    log.warning("text fara punct, tradus fortat: %r", grp.text[:40])
+            elif still >= self.hard_limit:
+                log.debug("text fara punct, tradus dupa limita: %r", grp.text[:40])
                 ready.append(grp)
         self._entries = entries
         return ready, len(entries)

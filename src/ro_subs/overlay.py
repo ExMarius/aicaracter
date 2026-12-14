@@ -12,6 +12,7 @@ import platform
 import tkinter as tk
 from tkinter import font as tkfont
 
+from .placement import place_box
 from .types import Block
 
 log = logging.getLogger(__name__)
@@ -269,6 +270,29 @@ class Overlay:
         # dreptunghiurile ocupate (pentru mascarea din captura urmatoare)
         self.last_boxes = [self._box_rect(b, show_original) for b in drawn]
 
+    def _avoid_speaker(self, b: Block, x: int, y: int, box_w: int, box_h: int) -> int:
+        """Muta cutia daca ar acoperi numele vorbitorului („Chagin", „Paimon")."""
+        sr = getattr(b, "speaker_rect", None)
+        if not sr:
+            return y
+        ox, oy = self._real_origin()
+        nx1, ny1, nx2, ny2 = sr[0] - ox, sr[1] - oy, sr[2] - ox, sr[3] - oy
+        # fara suprapunere pe orizontala? atunci nu e problema
+        if x + box_w <= nx1 - 2 or x >= nx2 + 2:
+            return y
+        if y + box_h <= ny1 - 2 or y >= ny2 + 2:
+            return y
+        # 1) urcam cutia deasupra numelui
+        up = ny1 - box_h - 3
+        if up >= 2:
+            return up
+        # 2) coboram cutia sub nume
+        down = ny2 + 3
+        if down + box_h <= self.height - 2:
+            return down
+        # 3) nu incape nici sus nici jos: o mutam lateral de nume
+        return y
+
     def _box_color(self) -> str:
         return self.bg
 
@@ -378,12 +402,18 @@ class Overlay:
         x = cx - box_w // 2
         x = max(2, min(x, self.width - box_w - 2))
         if self.mode == "in-place":
-            y = y1 - 2
+            x = max(2, min(cx - box_w // 2, self.width - box_w - 2))
+            y = max(2, min(y1 - 2, self.height - box_h - 2))
         else:
-            y = y1 - box_h - 2
-            if y < 2:
-                y = min(y1 - 2, self.height - box_h - 2)
-        y = max(2, min(y, self.height - box_h - 2))
+            # aceeasi geometrie ca in teste (placement.place_box)
+            sr = getattr(b, "speaker_rect", None)
+            x, y = place_box(
+                (x1 + ox, y1 + oy, x2 + ox, y2 + oy),
+                box_w, box_h, self.width, self.height,
+                speaker_rect=sr,
+            )
+            x -= ox
+            y -= oy
 
         # cutia are EXACT culoarea de fundal -> "gaura" transparenta cu text
         self.canvas.create_rectangle(x, y, x + box_w, y + box_h, fill=self.bg, outline=FG_BORDER)

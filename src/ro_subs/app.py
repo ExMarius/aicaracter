@@ -131,7 +131,7 @@ class RoSubsApp:
         self._latest_frame_ts = 0.0
         self._busy = False
         self._idle_rounds = 0
-        self._base_interval = max(0.25, cfg.interval)
+        self._base_interval = max(0.2, cfg.interval)
         self._last_blocks: list[Block] = []
         self._last_blocks_ts = 0.0
         self._want_visible = False
@@ -271,6 +271,17 @@ class RoSubsApp:
         ttk.Button(row4, text="Preview 5s", command=self.show_preview).pack(side="left", padx=4)
         ttk.Button(row4, text="Test desenare", command=self.show_draw_test).pack(side="left", padx=4)
         ttk.Button(row4, text="Diagnostic", command=self.show_diagnostic).pack(side="left", padx=4)
+
+        row5 = tk.Frame(self.root, bg="#12151c")
+        row5.pack(pady=(0, 4))
+        tk.Label(row5, text="Viteză:", bg="#12151c", fg="#9aa0aa",
+                 font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self.var_speed = tk.StringVar(value=self.cfg.speed_mode)
+        for label, val in (("Rapidă", "fast"), ("Normală", "normal")):
+            ttk.Radiobutton(
+                row5, text=label, value=val, variable=self.var_speed,
+                command=self._set_speed,
+            ).pack(side="left", padx=4)
 
         self.var_settle = tk.BooleanVar(value=self.cfg.settle_seconds > 0)
         ttk.Checkbutton(
@@ -636,12 +647,27 @@ class RoSubsApp:
         except tk.TclError:
             pass
 
+    def _set_speed(self) -> None:
+        """Rapida: traduce imediat ce randul s-a oprit din scris (~0.4s)."""
+        fast = self.var_speed.get() == "fast"
+        self.cfg.speed_mode = self.var_speed.get()
+        self.cfg.settle_seconds = 0.4 if fast else 0.9
+        self.cfg.interval = 0.35 if fast else 0.5
+        self.stabilizer.settle = self.cfg.settle_seconds if self.var_settle.get() else 0.0
+        self._base_interval = self.cfg.interval
+        self.cfg.save()
+        self.toast_msg(
+            "Viteză rapidă: traducerea apare în ~0,4s după ce rândul s-a terminat."
+            if fast else "Viteză normală (mai stabilă).", 8,
+        )
+
     def _toggle_settle(self) -> None:
-        self.cfg.settle_seconds = 2.5 if self.var_settle.get() else 0.0
+        self.cfg.settle_seconds = (0.4 if self.cfg.speed_mode == "fast" else 0.9) \
+            if self.var_settle.get() else 0.0
         self.stabilizer.settle = self.cfg.settle_seconds
         self.cfg.save()
         self.toast_msg(
-            "Aștept rândul complet înainte de traducere." if self.var_settle.get()
+            "Traduc când rândul s-a oprit din scris (~1s)." if self.var_settle.get()
             else "Traduc imediat ce apare text (poate pâlpâi).", 8,
         )
 

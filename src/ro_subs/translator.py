@@ -25,7 +25,7 @@ GOOGLE_HOSTS = (
     "translate.google.com",
 )
 GOOGLE_PATH = "/translate_a/single"
-DEFAULT_DELAY = 0.35  # secunde intre cereri, ca sa nu fim limitati
+DEFAULT_DELAY = 0.12  # secunde intre cereri (mic, ca traducerea sa apara repede)
 
 
 class TranslateError(RuntimeError):

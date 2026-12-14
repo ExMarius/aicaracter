@@ -32,10 +32,12 @@ class Config:
     region: list[int] | None = None
     monitor: int = 1
     # procesare
-    interval: float = 0.6          # secunde intre capturi
+    interval: float = 0.35         # secunde intre capturi (mai rapid)
     process_scale: float = 0.67    # redimensionare inainte de OCR (viteza)
     show_original: bool = False    # textul englez sub traducere (implicit: doar romana)
-    settle_seconds: float = 2.5    # cat asteptam randul sa se termine (jocul scrie litera cu litera)
+    settle_seconds: float = 0.4    # cat asteptam randul sa se termine (jocul scrie litera cu litera)
+    quick_translate: bool = True   # traduce si numele/etichetele mici (mai rapid)
+    speed_mode: str = "fast"       # "fast" (implicit) sau "normal"
     auto_hide: bool = True         # ascunde overlay-ul cand nu e text
     panel_mode: str = "overlay"    # "overlay" (cutii peste text) sau "in-place" (peste randul englez)
     panel_bg: str = "#0b0b10"      # culoarea cutiilor de traducere
@@ -47,7 +49,7 @@ class Config:
     target_lang: str = "ro"
     proxy: str | None = None
     max_groups: int = 5
-    max_new_translations: int = 3   # cate texte noi traducem pe cadru (restul din cache)
+    max_new_translations: int = 6   # cate texte noi traducem pe cadru (restul din cache)
     # hotkeys (virtual key codes Windows)
     toggle_key: int = 0x77         # F8
     region_key: int = 0x76         # F7

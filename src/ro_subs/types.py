@@ -18,3 +18,5 @@ class Block:
     rect: tuple[int, int, int, int] | None = None
     # eticheta scurta (nume NPC / buton): afisata ca atare, cu un punct colorat
     badge: bool = False
+    # dreptunghiul numelui vorbitorului (in pixeli de ecran) - nu desenam peste el
+    speaker_rect: tuple[int, int, int, int] | None = None
