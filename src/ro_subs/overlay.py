@@ -27,16 +27,28 @@ FG_BORDER = "#2a2f3a"
 
 
 def enable_dpi_awareness() -> None:
-    """Coordonatele mss si ale ferestrelor sa fie in pixeli fizici."""
+    """Coordonatele capturii si ale ferestrelor sa fie in pixeli fizici.
+
+    Fara asta, pe ecrane cu scalare (125%/150%), captura e in pixeli fizici
+    dar ferestrele Tk raporteaza pixeli „virtuali” -> cutiile apar deplasate.
+    """
     if not IS_WINDOWS:
         return
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor
+        # per-monitor aware v2 (Windows 10 1703+)
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
     except Exception:  # noqa: BLE001
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:  # noqa: BLE001
-            pass
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _make_click_through(window: tk.Misc, enabled: bool = True) -> None:
@@ -248,6 +260,7 @@ class Overlay:
         self._last_key = key
 
         self.canvas.delete("all")
+        self._sync_size()
         # desenam de sus in jos, ca blocurile care se suprapun sa arate bine
         for b in sorted((b for b in blocks if b.rect and b.translation), key=lambda b: b.rect[1]):
             self._draw_block(b, show_original=show_original)
@@ -255,14 +268,44 @@ class Overlay:
     def _box_color(self) -> str:
         return self.bg
 
+    def _sync_size(self) -> None:
+        """Daca Windows a scalat fereastra (DPI), marim canvasul cat fereastra reala."""
+        try:
+            cw = self.canvas.winfo_width()
+            ch = self.canvas.winfo_height()
+            if cw > 100 and ch > 100 and (abs(cw - self.width) > 4 or abs(ch - self.height) > 4):
+                self.width, self.height = cw, ch
+                log.debug("overlay redimensionat la %sx%s", cw, ch)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _real_origin(self) -> tuple[int, int]:
+        """Coltul stanga-sus AL FERESTREI, in pixeli fizici de ecran.
+
+        Il intrebam pe Windows: Tk poate raporta coordonate "virtualizate" pe
+        ecrane cu scalare, iar atunci cutiile apareau deplasate spre dreapta.
+        """
+        if IS_WINDOWS:
+            try:
+                from .win_util import physical_window_rect
+
+                hwnd = ctypes.windll.user32.GetParent(self.top.winfo_id()) or self.top.winfo_id()
+                rect = physical_window_rect(hwnd)
+                if rect:
+                    return rect[0], rect[1]
+            except Exception:  # noqa: BLE001
+                pass
+        return self.x, self.y
+
     def _draw_block(self, b: Block, show_original: bool) -> None:
         assert b.rect is not None
         x1, y1, x2, y2 = b.rect
-        # coordonate relative la fereastra overlay
-        x1 -= self.x
-        y1 -= self.y
-        x2 -= self.x
-        y2 -= self.y
+        # coordonate relative la fereastra overlay (origine reala, nu presupusa)
+        ox, oy = self._real_origin()
+        x1 -= ox
+        y1 -= oy
+        x2 -= ox
+        y2 -= oy
 
         orig_w = max(90, x2 - x1)
         orig_h = max(18, y2 - y1)
@@ -396,6 +439,24 @@ class RegionSelector:
             sel.attributes("-alpha", 0.35)
         except tk.TclError:
             pass
+
+        # pe ecrane scalate, Tk primeste marimea in pixeli „virtuali”; o corectam
+        # ca sa acopere exact monitorul (altfel apare ca un patratel intr-un colt)
+        try:
+            sel.update_idletasks()
+            rw = sel.winfo_width()
+            rh = sel.winfo_height()
+            if rw > 100 and rh > 100:
+                fx = self.sw / rw
+                fy = self.sh / rh
+                if abs(fx - 1) > 0.02 or abs(fy - 1) > 0.02:
+                    user32 = ctypes.windll.user32 if IS_WINDOWS else None
+                    if user32:
+                        hwnd = user32.GetParent(sel.winfo_id()) or sel.winfo_id()
+                        user32.SetWindowPos(hwnd, -1, self.x, self.y, self.sw, self.sh, 0x0040)
+                        log.info("selector scalat corectat: %.2f/%.2f", fx, fy)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("corectie scala selector: %s", exc)
 
         frame = tk.Frame(sel, bg="#101418", highlightthickness=0, bd=0)
         frame.pack(fill="both", expand=True)

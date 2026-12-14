@@ -56,6 +56,34 @@ def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     return pt.x, pt.y, rect.right - rect.left, rect.bottom - rect.top
 
 
+def physical_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Dreptunghiul FIZIC (pixeli reali) al unei ferestre, indiferent de DPI.
+
+    GetWindowRect intoarce coordonate „virtualizate” cand procesul nu e
+    per-monitor DPI aware; aici cerem explicit valorile fizice.
+    """
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        fn = ctypes.windll.user32.GetWindowRect
+        try:
+            fn.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+            fn.restype = wintypes.BOOL
+            # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+            ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:  # noqa: BLE001
+            pass
+        rect = wintypes.RECT()
+        if fn(hwnd, ctypes.byref(rect)):
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            if w > 0 and h > 0:
+                return rect.left, rect.top, w, h
+    except Exception as exc:  # noqa: BLE001
+        log.debug("physical_window_rect: %s", exc)
+    return None
+
+
 def client_to_screen(hwnd: int, x: int = 0, y: int = 0) -> tuple[int, int] | None:
     if not IS_WINDOWS or not hwnd:
         return None

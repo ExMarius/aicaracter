@@ -390,7 +390,8 @@ class RoSubsApp:
         return (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
 
     def select_region(self) -> None:
-        rect = self._selection_rect()
+        rect = self._selection_rect()  # (x, y, w, h) in pixeli fizici
+        log.info("selectie zona pe rect=%s", rect)
         box = RegionSelector(self.root, *rect).run()
         if not box:
             return
@@ -468,7 +469,7 @@ class RoSubsApp:
         if region is None:
             dx, dy, dw, dh = self._desktop_size()
             region = Region(dx, dy, dw, dh)
-        w = int(min(region.width * 0.7, 1200))
+        w = int(min(region.width * 0.6, 900))
         x = region.x + (region.width - w) // 2
         y = region.y + int(region.height * 0.42)
         return [
@@ -523,7 +524,7 @@ class RoSubsApp:
                 return
             self.overlay.show(True)
             self.overlay.update_blocks(blocks, show_original=self.cfg.show_original, mirror=self.mirrored)
-            # aratam traducerea si in fereastra noastra (pentru cand jocul nu e in fata)
+            self._log_placement(blocks)
             first = blocks[0]
             self.toast_msg(
                 f"PREVIEW ({len(blocks)} texte):  „{first.original[:90]}”  →  „{first.translation[:160]}”",
@@ -550,6 +551,22 @@ class RoSubsApp:
 
     def _on_blocks(self, blocks: list[Block]) -> None:
         self.root.after(0, self._apply_blocks, blocks)
+
+    def _log_placement(self, blocks: list[Block]) -> None:
+        if not blocks:
+            return
+        try:
+            ov = self.overlay
+            ox, oy = ov._real_origin()
+            b = blocks[0]
+            log.info(
+                "plasare: text=%s overlay_origin=(%s,%s) overlay_size=(%s,%s) "
+                "demo_rect=%s primul_rect=%s",
+                self.source.kind, ox, oy, ov.width, ov.height,
+                self._demo_blocks()[0].rect, b.rect,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("log plasare: %s", exc)
 
     def _apply_blocks(self, blocks: list[Block]) -> None:
         self._last_blocks = blocks
