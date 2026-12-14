@@ -55,9 +55,21 @@ jobs:
           launch_rosubs.py
 
       - name: Self-test executabil (fara GUI)
+        shell: pwsh
         run: |
-          .\dist\RoSubs.exe --selftest
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Write-Host "Rulez self-test-ul executabilului..."
+          $ErrorActionPreference = "Continue"
+          & ".\dist\RoSubs.exe" --selftest 2>&1 | Out-String | Write-Host
+          $code = $LASTEXITCODE
+          Write-Host "Cod ieșire: $code"
+          $log = Join-Path $HOME "rosubs-selftest.txt"
+          if (Test-Path $log) {
+            Write-Host "----- raport selftest -----"
+            Get-Content $log | Write-Host
+          } else {
+            Write-Host "Raportul $log lipsește!"
+          }
+          if ($code -ne 0) { throw "Executabilul a eșuat self-test-ul (cod $code)" }
 
       - uses: actions/upload-artifact@v4
         with:
