@@ -27,6 +27,13 @@ Jocul rămâne nemodificat — aplicația doar „privește” ecranul.
 | **F8** | pauză / reluare |
 | **Ctrl + Esc** | ieșire |
 
+### Dacă apare o eroare la pornire
+
+În `%APPDATA%\RoSubsGenshin\` găsești `rosubs.log` (ce s-a întâmplat) și,
+după rularea `RoSubs.exe --selftest`, `selftest-report.txt` — spune exact ce
+componentă lipsește. Rulează `RoSubs.exe --list` și vezi ce monitoare/aplicații
+detectează.
+
 ### Setări utile (fereastra RoSubs)
 
 - **Urmează jocul automat** — dacă pornești Genshin după aplicație, o alege singură.
