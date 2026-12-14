@@ -140,6 +140,9 @@ class RoSubsApp:
         self._translate_ok: bool | None = None
         self._no_text_rounds = 0
         self._last_draw_ts = 0.0
+        self._last_groups_seen = 0
+        self._last_group_ts = 0.0
+        self._stabilizer_disabled = False
         self._mirror_checked_for: int | None = None
         self._frame_size_for_ocr: tuple[int, int] | None = None
         self._region_mask: tuple[int, int, int, int] | None = None
@@ -266,6 +269,7 @@ class RoSubsApp:
         row4.pack(pady=(0, 6))
         ttk.Button(row4, text="Test traducere", command=self.show_test).pack(side="left", padx=4)
         ttk.Button(row4, text="Preview 5s", command=self.show_preview).pack(side="left", padx=4)
+        ttk.Button(row4, text="Test desenare", command=self.show_draw_test).pack(side="left", padx=4)
         ttk.Button(row4, text="Diagnostic", command=self.show_diagnostic).pack(side="left", padx=4)
 
         self.var_settle = tk.BooleanVar(value=self.cfg.settle_seconds > 0)
@@ -495,6 +499,41 @@ class RoSubsApp:
             )
         ]
 
+    def show_draw_test(self) -> None:
+        """Arata 3 cutii de proba 6 secunde: izoleaza 'desenarea' de OCR/traducere."""
+        try:
+            from .types import Block as _B
+
+            region = self._current_region() or self.region
+            if region is not None:
+                cx = region.x + region.width // 2
+                cy = region.y + region.height // 2
+            else:
+                cx, cy = 800, 600
+            demo = [
+                _B(speaker="RoSubs", original="Demo", translation="TEST DESENARE - sus",
+                   y=cy - 220, rect=(cx - 160, cy - 200, cx + 160, cy - 176)),
+                _B(original="Demo", translation="TEST DESENARE - centru", badge=True,
+                   y=cy, rect=(cx - 160, cy, cx + 160, cy + 24)),
+                _B(original="Demo", translation="TEST DESENARE - jos", speaker="RoSubs",
+                   y=cy + 220, rect=(cx - 160, cy + 220, cx + 160, cy + 244)),
+            ]
+            self.overlay.update_blocks(demo, show_original=False, mirror=self.mirrored)
+            self.overlay.show(True)
+            self._manual_override = True
+            self._drawn_rects = []
+            self.root.after(6000, self._end_draw_test)
+            log.info("test desenare: overlay=%sx%s", self.overlay.width, self.overlay.height)
+            self.toast_msg("Ar trebui sa vezi 3 cutii (sus, centru, jos) timp de 6 secunde. "
+                           "Daca NU le vezi, e o problema de desenare - apasa Diagnostic.", 10)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("test desenare esuat")
+            self.toast_msg(f"Test desenare esuat: {exc}", 20)
+
+    def _end_draw_test(self) -> None:
+        self._manual_override = False
+        self.overlay.show(False)
+
     def show_diagnostic(self) -> None:
         """Scrie in log tot ce ne trebuie ca sa repar o deplasare: captura + metrici."""
         try:
@@ -507,12 +546,24 @@ class RoSubsApp:
             self._debug_dump_once(frame)
             log.info(
                 "DIAGNOSTIC: sursa=%s region=%s frame=%sx%s process_scale=%.2f "
-                "overlay=(%s,%s %sx%s) mirrored=%s dpi_scale=%.2f",
+                "overlay=(%s,%s %sx%s) vizibil=%s mirrored=%s dpi_scale=%.2f",
                 self.source.kind, region, frame.shape[1], frame.shape[0],
                 self.cfg.process_scale, *self.overlay._real_origin(),
-                self.overlay.width, self.overlay.height, self.mirrored,
+                self.overlay.width, self.overlay.height, self.overlay.visible, self.mirrored,
                 self.root.winfo_fpixels("1i") / 96.0,
             )
+            # unde s-a oprit lantul OCR -> traducere -> desen
+            lines = self.pipeline.read(frame)
+            groups = build_screen_groups(lines, frame.shape[0])
+            log.info(
+                "DIAGNOSTIC lant: ocr_linii=%d grupuri=%d ultimele_blocuri=%d "
+                "grupe_asteptate=%d traducere_ok=%s pause=%s stabilizator_settle=%.1f",
+                len(lines), len(groups), len(self._last_blocks),
+                self._last_groups_seen, self._translate_ok, self.paused,
+                self.stabilizer.settle,
+            )
+            for ln in lines[:12]:
+                log.info("  OCR: %r %.2f y=%s-%s", ln.text[:60], ln.score, ln.y1, ln.y2)
             from .config import DEFAULT_CONFIG_PATH
             self.toast_msg(
                 f"Diagnostic scris. Trimite fișierele din {DEFAULT_CONFIG_PATH.parent} "
@@ -600,7 +651,18 @@ class RoSubsApp:
         self.cfg.save()
 
     def _on_blocks(self, blocks: list[Block]) -> None:
-        self.root.after(0, self._apply_blocks, blocks)
+        if not blocks:
+            return  # un cadru gol nu are voie sa stearga ce e deja pe ecran
+        try:
+            self.root.after(0, self._apply_blocks, blocks)
+        except RuntimeError:
+            pass  # fereastra s-a inchis
+
+    def _draw_fallback(self) -> None:
+        """Daca UI-ul a ramas in urma, redeseneaza ultimele blocuri primite."""
+        blocks = self.async_tr.last_blocks
+        if blocks and not self.overlay.visible:
+            self._apply_blocks(blocks)
 
     def _log_placement(self, blocks: list[Block]) -> None:
         if not blocks:
@@ -620,10 +682,16 @@ class RoSubsApp:
 
     def _apply_blocks(self, blocks: list[Block]) -> None:
         # daca OCR-ul nu mai gaseste text (pentru ca am mascat propriile cutii),
-        # pastram ultima traducere pana dispare dialogul din joc
+        # pastram ultima traducere pana dispare din joc - dar nu la nesfarsit:
+        # cand scena se schimba, vechea traducere trebuie SA DISPARA, altfel
+        # ramane agatata si pare ca "nu mai traduce nimic".
         now = time.time()
         if blocks:
             if self._same_scene(blocks):
+                if now - self._last_blocks_ts > 6.0:
+                    # nu mai e "acelasi cadru": e o linie muribunda tinuta artificial
+                    self._last_blocks = []
+                    return
                 self._last_blocks_ts = now  # doar reinnoim "prospetimea"
                 # reimprospatam desenul la fiecare ~6s (jocul poate sterge suprapunerea)
                 if self.overlay.visible and now - self._last_draw_ts > 6.0:
@@ -714,6 +782,19 @@ class RoSubsApp:
         self._auto_follow_game()
         # traducerea se vede ATATA TIMP cat textul e proaspat pe ecran.
         # (fereastra noastra de control poate avea focusul - nu conteaza)
+        # status "in direct": se vede unde e blocajul
+        if not self.paused:
+            age_g = time.time() - self._last_group_ts
+            if self._last_groups_seen and age_g < 2.0:
+                self.status_var.set(f"OCR: {self._last_groups_seen} texte · traduc…")
+            elif self._last_groups_seen and age_g < 8.0:
+                self.status_var.set("OCR vede text, dar traducerea nu a ajuns la desen")
+            elif self._last_blocks:
+                self.status_var.set("Traducere pe ecran · aștept rând nou")
+            else:
+                self.status_var.set("Nu văd text pe ecran (verifică sursa/zona)")
+        # auto-vindecare: traducerea exista, dar nu s-a ajuns la desen -> desenam
+        self._draw_fallback()
         fresh = bool(self._last_blocks) and (time.time() - self._last_blocks_ts) < 12.0
         if self._no_text_rounds >= 8:  # ~4s fara niciun text: dialogul s-a terminat
             self._last_blocks = []
@@ -805,7 +886,16 @@ class RoSubsApp:
                 # in coordonate de ecran, ca overlay-ul sa deseneze exact peste text
                 self._to_screen_coords(groups_all)
                 groups_all = self._drop_own_window(groups_all)
+                if groups_all:
+                    self._last_groups_seen = len(groups_all)
+                    self._last_group_ts = time.time()
                 # jocul scrie litera cu litera: nu traducem randul pana nu e gata
+                # daca totusi nu s-a afisat nimic de mult timp, traducem imediat
+                asteptare = self.stabilizer.settle
+                if time.time() - self._last_draw_ts > 15.0:
+                    asteptare = 0.0
+                    self._stabilizer_disabled = True
+                self.stabilizer.settle = asteptare
                 try:
                     groups, pe_ecran = self.stabilizer.filter(groups_all)
                 except Exception:  # noqa: BLE001 - un bug aici nu are voie sa opreasca traducerea

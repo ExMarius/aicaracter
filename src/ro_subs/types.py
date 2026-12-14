@@ -16,3 +16,5 @@ class Block:
     y: int = 0
     # dreptunghiul textului original, in coordonate de ECRAN (pixeli fizici)
     rect: tuple[int, int, int, int] | None = None
+    # eticheta scurta (nume NPC / buton): afisata ca atare, cu un punct colorat
+    badge: bool = False

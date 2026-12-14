@@ -161,8 +161,23 @@ def test_full_pipeline_on_real_capture(tmp_path):
     assert any(len(g.text) > 20 for g in ready), [g.text for g in groups]
 
 
-def test_static_label_translates_after_settle():
-    """Etichetele/meniurile fara punctuatie apar dupa 2.5s (nu niciodata)."""
+def test_npc_name_appears_immediately():
+    """Numele deasupra NPC-urilor trebuie tradus imediat, nu dupa 2.5s."""
+    from ro_subs.pipeline import LineStabilizer, is_label
+
+    class G:
+        def __init__(self, text, bbox):
+            self.text, self.bbox = text, bbox
+
+    assert is_label("Anastasya") and is_label("Paimon") and is_label("Auto")
+    assert not is_label("...Her")  # dialog in curs de scriere
+    st = LineStabilizer(settle=2.5)
+    ready, _ = st.filter([G("Anastasya", (100, 900, 240, 920))], now=0)
+    assert [g.text for g in ready] == ["Anastasya"]
+
+
+def test_long_label_without_punctuation_appears_after_settle():
+    """Un rand lung fara punct nu poate ramane netradus la infinit."""
     from ro_subs.pipeline import LineStabilizer
 
     class G:
@@ -170,8 +185,9 @@ def test_static_label_translates_after_settle():
             self.text, self.bbox = text, bbox
 
     st = LineStabilizer(settle=2.5)
-    assert st.filter([G("Auto", (100, 900, 140, 920))], now=0)[0] == []
-    assert st.filter([G("Auto", (100, 900, 140, 920))], now=2.6)[0]
+    t = "statue of the seven unlocked in this area"
+    assert st.filter([G(t, (100, 900, 600, 930))], now=0)[0] == []
+    assert st.filter([G(t, (100, 900, 600, 930))], now=2.6)[0]
 
 
 def test_pipeline_produces_blocks_with_stabilizer(monkeypatch):
@@ -208,3 +224,39 @@ def test_pipeline_produces_blocks_with_stabilizer(monkeypatch):
     blocks = Pipeline(FakeTranslator()).blocks_for(ready)
     assert blocks, "pipeline gol -> nu s-ar afisa nimic pe ecran"
     assert all(b.translation and b.rect for b in blocks)
+
+
+def test_npc_names_are_shown_not_translated():
+    """Numele deasupra NPC-urilor: apar ca atare (badge), nu pleaca la Google."""
+    from ro_subs.ocr import OcrLine
+    from ro_subs.pipeline import Pipeline, build_screen_groups
+    from ro_subs.translator import Translator
+
+    class Boom(Translator):
+        def __init__(self):
+            pass
+
+        def translate(self, text, source=None, target=None):
+            raise AssertionError("numele NPC nu trebuie tradus!")
+
+    lines = [
+        OcrLine("Anastasya", 0.98, 520, 300, 640, 322),
+        OcrLine("Katheryne", 0.97, 900, 260, 1010, 282),
+    ]
+    groups = build_screen_groups(lines, 1080)
+    blocks = Pipeline(Boom()).blocks_for(groups)
+    assert len(blocks) == 2
+    assert {b.translation for b in blocks} == {"Anastasya", "Katheryne"}
+    assert all(b.badge for b in blocks)
+
+
+def test_npc_names_survive_max_groups_limit():
+    """Chiar si cu 5 dialoguri mari pe ecran, numele NPC nu sunt aruncate."""
+    from ro_subs.ocr import OcrLine
+    from ro_subs.pipeline import build_screen_groups
+
+    lines = [OcrLine(f"Line number {i} of a long dialogue text here.", 0.9, 100, 100 + i * 60, 900, 130 + i * 60) for i in range(7)]
+    lines.append(OcrLine("Paimon", 0.99, 700, 1000, 780, 1022))
+    groups = build_screen_groups(lines, 1080)
+    texts = [g.text for g in groups]
+    assert "Paimon" in texts, texts

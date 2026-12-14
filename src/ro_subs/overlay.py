@@ -310,8 +310,15 @@ class Overlay:
         ox, oy = self._real_origin()
         assert b.rect is not None
         x1, y1, x2, y2 = b.rect
-        w = max(140, int((x2 - x1) * 1.7))
-        h = max(34, int((y2 - y1) * 2.6))
+        ow, oh = max(1, x2 - x1), max(1, y2 - y1)
+        # numele de deasupra NPC-urilor sunt mici: cutia trebuie sa le acopere
+        # frumos, nu sa fie un panou lat cat jumatate de ecran
+        if oh <= 24 and len(b.original) <= 26:
+            w = max(60, ow + 10)
+            h = max(20, oh + 12)
+        else:
+            w = max(140, int(ow * 1.7))
+            h = max(34, int(oh * 2.6))
         x = max(ox + 2, min((x1 + x2) // 2 - w // 2, ox + self.width - w - 2))
         y = max(oy + 2, min(y1 - h - 4, oy + self.height - h - 2))
         return x, y, x + w, y + h
@@ -341,12 +348,18 @@ class Overlay:
             except tk.TclError:
                 pass
 
-        text = ("▸ " if b.choice else "") + b.translation
+        prefix = "▸ " if b.choice else ("• " if getattr(b, "badge", False) else "")
+        text = prefix + b.translation
         pad_x, pad_y = 7, 3
-        lines = self._wrap(text, int(orig_w * 1.6), self.f_ro)
+        short_label = orig_h <= 24 and len(text) <= 30
+        if short_label:
+            lines = [text]  # numele NPC: un singur rand, centrat, fara rupere
+        else:
+            lines = self._wrap(text, int(orig_w * 1.6), self.f_ro)
         line_h = self.f_ro.metrics("linespace") + 1
+        need_w = max(self.f_ro.measure(ln) for ln in lines) + 2 * pad_x
         box_w = min(
-            int(max(orig_w, max(self.f_ro.measure(ln) for ln in lines) + 2 * pad_x)),
+            int(max(orig_w, need_w)),
             int(self.width * 0.9),
         )
         box_h = len(lines) * line_h + 2 * pad_y

@@ -117,6 +117,23 @@ class Pipeline:
         out = restore_terms(out, mapping)
         return postprocess(out)
 
+    def _label_block(self, grp: TextGroup) -> Block:
+        """Eticheta scurta (nume NPC, buton de UI): o aratam ca atare.
+
+        Nu are rost sa traducem "Anastasya" sau "Auto" - Google poate intoarce
+        ceva aiurea si ar consuma si o cerere. Numele proprii ramanand neschimbate
+        e exact ce face si jocul oficial in alte limbi.
+        """
+        return Block(
+            speaker="",
+            original=grp.text,
+            translation=grp.text,
+            choice=grp.choice,
+            y=grp.bbox[1],
+            rect=grp.bbox,
+            badge=True,
+        )
+
     def blocks_for(self, groups: list[TextGroup]) -> list[Block]:
         """Traduce grupurile; ce e deja in cache nu mai pleaca la server.
 
@@ -126,6 +143,9 @@ class Pipeline:
         blocks: list[Block] = []
         translated = 0
         for grp in groups[: self.max_groups]:
+            if is_label(grp.text):
+                blocks.append(self._label_block(grp))
+                continue
             protected, _ = protect_terms(grp.text)
             cached = self.translator._cache_get(cache_key(protected)) is not None
             if not cached and translated >= self.max_new_per_frame:
@@ -187,7 +207,12 @@ def build_screen_groups(
         return h + min(len(grp.text), 200) * 0.6
 
     out.sort(key=score, reverse=True)
-    return out[:max_blocks]
+    # pastram blocurile mari, dar si numele scurte de deasupra NPC-urilor
+    keep = out[:max_blocks]
+    for grp in out[max_blocks:]:
+        if is_label(grp.text) and len(keep) < max_blocks + 6:
+            keep.append(grp)
+    return keep
 
 
 # finalurile de propozitie: daca randul se termina asa, textul e complet
@@ -200,6 +225,24 @@ def looks_complete(text: str) -> bool:
     if not t:
         return False
     return t[-1] in _SENTENCE_END
+
+
+def is_label(text: str) -> bool:
+    """Text scurt, fara punctuatie finala: nume deasupra NPC, etichete de UI.
+
+    Important: un rand care INCEPE cu "..." sau se termina cu "..." e dialog
+    in curs de scriere, nu eticheta - altfel l-am traduce pe jumatate.
+    """
+    t = (text or "").strip()
+    if not (2 <= len(t) <= 40):
+        return False
+    if t[-1] in _SENTENCE_END or t.endswith("..."):
+        return False
+    if t.startswith((".", "...", "-", "_", "*")):
+        return False
+    if not t[0].isalpha():
+        return False
+    return len(t.split()) <= 4
 
 
 def _same_slot(a: tuple, b: tuple) -> bool:
@@ -222,11 +265,15 @@ class LineStabilizer:
     cutia romaneasca se umple treptat si se retraduce de zeci de ori (palpaie).
     Asa ca:
       - randul e gata imediat daca se termina cu punct/semn de punctuatie;
-      - altfel asteptam `settle` secunde de nemiscare (meniuri, etichete).
+      - numele scurte (deasupra NPC-urilor: "Anastasya", "Paimon") sunt gata
+        imediat - nu au cum sa fie "scrise litera cu litera" si sunt cerute des;
+      - restul: asteptam `settle` secunde de nemiscare, dar NICIODATA mai mult
+        de `hard_limit` (altfel un text fara punctuatie nu s-ar traduce niciodata).
     """
 
-    def __init__(self, settle: float = 2.5):
+    def __init__(self, settle: float = 2.5, hard_limit: float = 2.5):
         self.settle = settle
+        self.hard_limit = max(hard_limit, settle)
         self._entries: list[dict] = []
 
     def filter(self, groups, now: float | None = None):
@@ -254,7 +301,11 @@ class LineStabilizer:
                     e["since"] = now
                 e["rect"] = grp.bbox
             entries.append(e)
-            if looks_complete(grp.text) or (now - e["since"]) >= self.settle:
+            if looks_complete(grp.text) or is_label(grp.text):
+                ready.append(grp)
+            elif (now - e["since"]) >= self.settle:
+                if (now - e["since"]) > self.hard_limit * 3:
+                    log.warning("text fara punct, tradus fortat: %r", grp.text[:40])
                 ready.append(grp)
         self._entries = entries
         return ready, len(entries)
@@ -302,6 +353,10 @@ class AsyncTranslator:
             if blocks:
                 self._last_blocks = blocks
             self.on_blocks(blocks)
+
+    @property
+    def last_blocks(self) -> list[Block]:
+        return list(self._last_blocks)
 
     def stop(self) -> None:
         with self._cv:
