@@ -54,22 +54,21 @@ jobs:
           --hidden-import tkinter.messagebox
           launch_rosubs.py
 
-      - name: Self-test executabil (fara GUI)
+      - name: Extrage raportul de self-test din executabil
         shell: pwsh
         run: |
-          Write-Host "Rulez self-test-ul executabilului..."
-          $ErrorActionPreference = "Continue"
-          & ".\dist\RoSubs.exe" --selftest 2>&1 | Out-String | Write-Host
-          $code = $LASTEXITCODE
-          Write-Host "Cod ieșire: $code"
-          $log = Join-Path $HOME "rosubs-selftest.txt"
-          if (Test-Path $log) {
-            Write-Host "----- raport selftest -----"
-            Get-Content $log | Write-Host
-          } else {
-            Write-Host "Raportul $log lipsește!"
-          }
-          if ($code -ne 0) { throw "Executabilul a eșuat self-test-ul (cod $code)" }
+          $dst = Join-Path $env:RUNNER_TEMP "rosubs-selftest.txt"
+          $p = Start-Process -FilePath ".\dist\RoSubs.exe" -ArgumentList "--selftest" -PassThru -Wait
+          if (Test-Path $dst) { Copy-Item $dst ".\selftest-report.txt" }
+          Write-Host "Cod ieșire: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "Self-test executabil EȘUAT" }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest-report
+          path: selftest-report.txt
+          if-no-files-found: warn
 
       - uses: actions/upload-artifact@v4
         with:
