@@ -37,11 +37,14 @@ detectează.
 
 ### Dacă nu vezi traducerea
 
-1. Apasă **«Test traducere»** în fereastra RoSubs — ar trebui să apară o cutie cu text
-   pe monitorul ales. Dacă apare, overlay-ul funcționează.
+0. Privește primul rând de status din fereastra RoSubs: scrie dacă traducerea
+   (Google) răspunde sau nu. Aplicația testează asta automat la pornire.
+1. Apasă **«Test traducere»** — apare o cutie cu „TEST RoSubs” pe monitorul ales.
+   Dacă apare, desenarea funcționează.
 2. Apasă **«Preview 5s»** — face o captură acum, traduce ce găsește și afișează 10 secunde.
    Așa vezi imediat dacă OCR-ul prinde textul jocului.
 3. Verifică jocul: **Fereastră completă (borderless)**, nu Fullscreen.
+   Panoul de traducere e transparent pe pixeli: se văd doar cutiile peste text.
 4. Dacă textul apare oglindit, lasă bifa `mirror_fix` activă în config (implicit) —
    corectează capturile „DXGI flip” pe care le dau unele jocuri.
 
