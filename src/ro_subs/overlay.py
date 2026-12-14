@@ -262,6 +262,7 @@ class Overlay:
 
         self.canvas.delete("all")
         self._sync_size()
+        self._last_blocks_snapshot = list(blocks)
         drawn = sorted((b for b in blocks if b.rect and b.translation), key=lambda b: b.rect[1])
         for b in drawn:
             self._draw_block(b, show_original=show_original)
@@ -407,6 +408,14 @@ class Overlay:
     def toggle(self) -> bool:
         self.show(not self.visible)
         return self.visible
+
+    def force_redraw(self, show_original: bool = False) -> None:
+        """Redeseneaza exact ultimul continut (fara sa astepte blocuri noi)."""
+        if self.canvas is None:
+            return
+        self.canvas.delete("all")
+        for b in getattr(self, "_last_blocks_snapshot", []):
+            self._draw_block(b, show_original=show_original)
 
     def clear(self) -> None:
         if self.canvas is None:

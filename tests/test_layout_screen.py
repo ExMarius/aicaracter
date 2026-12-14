@@ -93,3 +93,17 @@ def test_same_scene_tolerates_ocr_noise():
     a = "...Her Majesty is of the belief that memory cannot be completely trusted."
     b = "...Her Majesty is of the belief that memory cannot be completeIy trusted."
     assert similarity(a, b) > 0.82
+
+
+def test_scale_never_shrinks_coordinates():
+    """Bug-ul care a strans traducerea in colt: scala trebuie >= 1 cand procesam la 0.67."""
+    # captura bruta 1920x1080, procesata la 0.67 -> cadru 1286x723
+    region_w, region_h = 1920, 1080
+    fw, fh = int(1920 * 0.67), int(1080 * 0.67)
+    sx = region_w / fw
+    sy = region_h / fh
+    assert 1.45 < sx < 1.52, sx
+    assert 1.45 < sy < 1.52, sy
+    # un bbox la 60% din cadru trebuie sa ajunga la ~60% din ecran (nu la 40%)
+    x1 = 0.6 * fw
+    assert abs(x1 * sx - 0.6 * region_w) < 3

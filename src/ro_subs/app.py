@@ -139,7 +139,9 @@ class RoSubsApp:
         self._overlay_hold_until = 0.0
         self._translate_ok: bool | None = None
         self._no_text_rounds = 0
+        self._last_draw_ts = 0.0
         self._mirror_checked_for: int | None = None
+        self._frame_size_for_ocr: tuple[int, int] | None = None
         self._region_mask: tuple[int, int, int, int] | None = None
         self._own_window_rect: tuple[int, int, int, int] | None = None
         self._drawn_rects: list[tuple[int, int, int, int]] = []
@@ -263,6 +265,7 @@ class RoSubsApp:
         row4.pack(pady=(0, 6))
         ttk.Button(row4, text="Test traducere", command=self.show_test).pack(side="left", padx=4)
         ttk.Button(row4, text="Preview 5s", command=self.show_preview).pack(side="left", padx=4)
+        ttk.Button(row4, text="Diagnostic", command=self.show_diagnostic).pack(side="left", padx=4)
 
         self.var_orig = tk.BooleanVar(value=self.cfg.show_original)
         ttk.Checkbutton(
@@ -484,6 +487,33 @@ class RoSubsApp:
             )
         ]
 
+    def show_diagnostic(self) -> None:
+        """Scrie in log tot ce ne trebuie ca sa repar o deplasare: captura + metrici."""
+        try:
+            region = self._current_region()
+            cap = self._ensure_capturer()
+            if region is None or cap is None:
+                self.toast_msg("Nu am sursa de captura aleasa.")
+                return
+            frame = cap.grab(region)
+            self._debug_dump_once(frame)
+            log.info(
+                "DIAGNOSTIC: sursa=%s region=%s frame=%sx%s process_scale=%.2f "
+                "overlay=(%s,%s %sx%s) mirrored=%s dpi_scale=%.2f",
+                self.source.kind, region, frame.shape[1], frame.shape[0],
+                self.cfg.process_scale, *self.overlay._real_origin(),
+                self.overlay.width, self.overlay.height, self.mirrored,
+                self.root.winfo_fpixels("1i") / 96.0,
+            )
+            from .config import DEFAULT_CONFIG_PATH
+            self.toast_msg(
+                f"Diagnostic scris. Trimite fișierele din {DEFAULT_CONFIG_PATH.parent} "
+                "(rosubs.log + captura_debug.png).", 20,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.exception("diagnostic esuat")
+            self.toast_msg(f"Diagnostic esuat: {exc}")
+
     def show_test(self) -> None:
         """Verifica TOT: desenarea cutiei + traducerea Google, si scrie rezultatul aici."""
         self.overlay.show(True)
@@ -574,10 +604,16 @@ class RoSubsApp:
     def _apply_blocks(self, blocks: list[Block]) -> None:
         # daca OCR-ul nu mai gaseste text (pentru ca am mascat propriile cutii),
         # pastram ultima traducere pana dispare dialogul din joc
+        now = time.time()
         if blocks:
             if self._same_scene(blocks):
-                self._last_blocks_ts = time.time()  # doar reinnoim "prospetimea"
+                self._last_blocks_ts = now  # doar reinnoim "prospetimea"
+                # reimprospatam desenul la fiecare ~6s (jocul poate sterge suprapunerea)
+                if self.overlay.visible and now - self._last_draw_ts > 6.0:
+                    self.overlay.force_redraw(show_original=self.cfg.show_original)
+                    self._last_draw_ts = now
                 return
+            self._last_draw_ts = now
             # daca mascarea ne-a furat numele vorbitorului, il luam din cadrul anterior
             prev = {b.translation: b.speaker for b in self._last_blocks if b.speaker}
             for b in blocks:
@@ -588,7 +624,13 @@ class RoSubsApp:
                 blocks, show_original=self.cfg.show_original, mirror=self.mirrored
             )
             self._drawn_rects = list(self.overlay.last_boxes)
-            log.debug("cutii desenate: %s", self._drawn_rects)
+            b0 = blocks[0]
+            log.info(
+                "desen: text_rect=%s cutie=%s ecran=%sx%s sursa=%s scara=%.3f",
+                b0.rect, self._drawn_rects[0] if self._drawn_rects else None,
+                self.overlay.width, self.overlay.height, self.source.kind,
+                self.cfg.process_scale,
+            )
             self._last_blocks_ts = time.time()
             if not self.overlay.visible:
                 self.overlay.show(True)
@@ -714,6 +756,7 @@ class RoSubsApp:
                         frame, None, fx=self.cfg.process_scale, fy=self.cfg.process_scale,
                         interpolation=cv2.INTER_AREA,
                     )
+                self._frame_size_for_ocr = (frame.shape[1], frame.shape[0])
                 with self._frame_lock:
                     self._latest_frame = frame
                     self._latest_frame_ts = time.time()
@@ -739,6 +782,7 @@ class RoSubsApp:
             t0 = time.time()
             try:
                 lines = self.pipeline.read(frame)
+                self._last_frame_size = self._frame_size_for_ocr or (frame.shape[1], frame.shape[0])
                 groups = build_screen_groups(lines, frame.shape[0])
                 # bbox e in coordonatele cadrului redimensionat -> il trecem
                 # in coordonate de ecran, ca overlay-ul sa deseneze exact peste text
@@ -848,12 +892,13 @@ class RoSubsApp:
         region = self._current_region()
         if region is None or not groups:
             return
-        ref_w, ref_h = self._last_frame_size  # cadrul BRUT
-        if ref_w <= 0 or ref_h <= 0:
+        # cadrul pe care a rulat OCR
+        fw, fh = self._last_frame_size
+        if fw <= 0 or fh <= 0:
             return
-        scale = self.cfg.process_scale if self.cfg.process_scale > 0 else 1.0
-        sx = (region.width / ref_w) * scale
-        sy = (region.height / ref_h) * scale
+        # ocr_pixels -> screen pixels (bbox e in coordonatele cadrului procesat)
+        sx = region.width / fw
+        sy = region.height / fh
         for grp in groups:
             x1, y1, x2, y2 = grp.bbox
             y1, y2 = min(y1, y2), max(y1, y2)
