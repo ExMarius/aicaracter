@@ -138,8 +138,11 @@ class RoSubsApp:
         self._manual_override = False
         self._overlay_hold_until = 0.0
         self._translate_ok: bool | None = None
+        self._no_text_rounds = 0
+        self._mirror_checked_for: int | None = None
         self._region_mask: tuple[int, int, int, int] | None = None
         self._own_window_rect: tuple[int, int, int, int] | None = None
+        self._drawn_rects: list[tuple[int, int, int, int]] = []
         self._last_frame_size: tuple[int, int] = (0, 0)
         self.mirrored = False
 
@@ -569,15 +572,29 @@ class RoSubsApp:
             log.debug("log plasare: %s", exc)
 
     def _apply_blocks(self, blocks: list[Block]) -> None:
-        self._last_blocks = blocks
-        self.overlay.update_blocks(
-            blocks, show_original=self.cfg.show_original, mirror=self.mirrored
-        )
+        # daca OCR-ul nu mai gaseste text (pentru ca am mascat propriile cutii),
+        # pastram ultima traducere pana dispare dialogul din joc
         if blocks:
+            if self._same_scene(blocks):
+                self._last_blocks_ts = time.time()  # doar reinnoim "prospetimea"
+                return
+            # daca mascarea ne-a furat numele vorbitorului, il luam din cadrul anterior
+            prev = {b.translation: b.speaker for b in self._last_blocks if b.speaker}
+            for b in blocks:
+                if not b.speaker:
+                    b.speaker = prev.get(b.translation, "")
+            self._last_blocks = blocks
+            self.overlay.update_blocks(
+                blocks, show_original=self.cfg.show_original, mirror=self.mirrored
+            )
+            self._drawn_rects = list(self.overlay.last_boxes)
+            log.debug("cutii desenate: %s", self._drawn_rects)
             self._last_blocks_ts = time.time()
-            self._overlay_hold_until = time.time() + 6.0
             if not self.overlay.visible:
                 self.overlay.show(True)
+        else:
+            # ecran fara text: nu stergem imediat; lasam sa expire natural
+            pass
 
     def _check_translation(self) -> None:
         """La pornire verificam daca traducerea chiar merge; scriem in fereastra."""
@@ -590,6 +607,23 @@ class RoSubsApp:
             self.root.after(0, self.toast_msg,
                             f"ATENȚIE: traducerea online nu functioneaza acum ({info[:70]}). "
                             "OCR-ul citește textul, dar nu-l poate traduce.", 25)
+
+    def _same_scene(self, blocks: list[Block]) -> bool:
+        """E acelasi dialog ca inainte? Comparam doar traducerea, tolerant la OCR."""
+        from .textutil import similarity
+
+        old = [b.translation for b in self._last_blocks if b.translation]
+        new = [b.translation for b in blocks if b.translation]
+        if not old or not new:
+            return False
+        # potrivim fiecare bloc nou cu unul vechi (ordinea poate varia putin)
+        for t in new:
+            if not any(similarity(t, o) > 0.82 for o in old):
+                return False
+        for o in old:
+            if not any(similarity(t, o) > 0.82 for t in new):
+                return False
+        return True
 
     def _game_in_front(self) -> bool:
         if not IS_WINDOWS:
@@ -621,7 +655,11 @@ class RoSubsApp:
         self._auto_follow_game()
         # traducerea se vede ATATA TIMP cat textul e proaspat pe ecran.
         # (fereastra noastra de control poate avea focusul - nu conteaza)
-        fresh = bool(self._last_blocks) and (time.time() - self._last_blocks_ts) < 5.0
+        fresh = bool(self._last_blocks) and (time.time() - self._last_blocks_ts) < 12.0
+        if self._no_text_rounds >= 8:  # ~4s fara niciun text: dialogul s-a terminat
+            self._last_blocks = []
+            self._drawn_rects = []
+            fresh = False
         visible_now = fresh and not self.paused
         if visible_now and not self.overlay.visible:
             self.overlay.show(True)
@@ -656,7 +694,19 @@ class RoSubsApp:
                     self.status_var_async("Fereastra aleasa e inchisa sau ascunsa.")
                     time.sleep(0.5)
                     continue
-                frame = cap.grab(region)
+                # verificam oglindirea o singura data pe fiecare fereastra
+                if self.source.kind == "window" and self._mirror_checked_for != self.source.hwnd:
+                    self._mirror_checked_for = self.source.hwnd
+                    self.mirrored = bool(
+                        self.cfg.mirror_fix and is_window_mirrored(self.source.hwnd)
+                    )
+                    log.info("oglindire fereastra %s: %s", self.source.hwnd, self.mirrored)
+                raw = cap.grab(region)
+                self._last_frame_size = (raw.shape[1], raw.shape[0])
+                if self.mirrored:
+                    raw = raw[:, ::-1].copy()  # captura DXGI e oglindita
+                self._apply_mask(raw)
+                frame = raw
                 if self.cfg.process_scale != 1.0:
                     import cv2
 
@@ -664,15 +714,6 @@ class RoSubsApp:
                         frame, None, fx=self.cfg.process_scale, fy=self.cfg.process_scale,
                         interpolation=cv2.INTER_AREA,
                     )
-                mirror_now = (
-                    self.cfg.mirror_fix
-                    and self.source.kind == "window"
-                    and is_window_mirrored(self.source.hwnd)
-                )
-                if mirror_now != self.mirrored:
-                    self.mirrored = mirror_now
-                    log.info("captura oglindita: %s", self.mirrored)
-                self._last_frame_size = (frame.shape[1], frame.shape[0])
                 with self._frame_lock:
                     self._latest_frame = frame
                     self._latest_frame_ts = time.time()
@@ -703,6 +744,8 @@ class RoSubsApp:
                 # in coordonate de ecran, ca overlay-ul sa deseneze exact peste text
                 self._to_screen_coords(groups)
                 groups = self._drop_own_window(groups)
+                # daca nu a mai ramas nimic (dialogul a disparut), marcam asta
+                self._no_text_rounds = 0 if groups else self._no_text_rounds + 1
                 self.async_tr.submit(groups, signature=(frame.shape[1], frame.shape[0], self.source.kind))
                 if groups:
                     self._idle_rounds = 0
@@ -722,6 +765,51 @@ class RoSubsApp:
             spent = time.time() - t0
             idle_extra = 0.0 if self._idle_rounds < 2 else min(1.2, 0.2 * self._idle_rounds)
             time.sleep(max(0.0, self._base_interval - spent + idle_extra))
+
+    def _debug_dump_once(self, frame) -> None:
+        """Salveaza o captura pentru diagnostic (o singura data, la cerere)."""
+        try:
+            import cv2
+            from .config import DEFAULT_CONFIG_PATH
+
+            out = DEFAULT_CONFIG_PATH.parent / "captura_debug.png"
+            cv2.imwrite(str(out), frame)
+            log.info("captura de debug salvata: %s", out)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("debug dump: %s", exc)
+
+    def _apply_mask(self, frame) -> None:
+        """Acopera cutiile noastre de traducere din captura.
+
+        Fara asta, OCR-ul citeste propria traducere si o retraduce la nesfarsit
+        (de aici textele amestecate si palpairea).
+        """
+        if not self._drawn_rects:
+            return
+        region = self._current_region()
+        if region is None:
+            return
+        ref_w, ref_h = frame.shape[1], frame.shape[0]  # cadrul brut primit
+        if ref_w <= 0 or ref_h <= 0:
+            return
+        sx = ref_w / region.width
+        sy = ref_h / region.height
+        try:
+            import cv2
+
+            for (mx1, my1, mx2, my2) in self._drawn_rects:
+                x1 = int((mx1 - region.x) * sx) - 8
+                y1 = int((my1 - region.y) * sy) - 8
+                x2 = int((mx2 - region.x) * sx) + 8
+                y2 = int((my2 - region.y) * sy) + 8
+                if x2 <= 0 or y2 <= 0 or x1 >= ref_w or y1 >= ref_h:
+                    continue
+                x1, y1 = max(0, x1), max(0, y1)
+                x2, y2 = min(ref_w, x2), min(ref_h, y2)
+                if x2 > x1 and y2 > y1:
+                    frame[y1:y2, x1:x2] = 0  # negru: OCR-ul nu mai vede text acolo
+        except Exception as exc:  # noqa: BLE001
+            log.debug("mascare: %s", exc)
 
     def _own_window_screen_rect(self) -> tuple[int, int, int, int] | None:
         """Dreptunghiul ferestrei noastre de control, in pixeli de ecran."""
@@ -752,20 +840,22 @@ class RoSubsApp:
         return kept
 
     def _to_screen_coords(self, groups) -> None:
-        """Scalframele OCR -> pixeli de ecran (si corectie daca e oglindit)."""
+        """Dreptunghiurile OCR -> pixeli de ecran.
+
+        OCR ruleaza pe cadrul redimensionat (process_scale), dar referinta
+        corecta e cadrul brut: scalam intai la brut, apoi la ecran.
+        """
         region = self._current_region()
         if region is None or not groups:
             return
-        ref_w, ref_h = self._last_frame_size
+        ref_w, ref_h = self._last_frame_size  # cadrul BRUT
         if ref_w <= 0 or ref_h <= 0:
             return
-        sx = region.width / ref_w
-        sy = region.height / ref_h
+        scale = self.cfg.process_scale if self.cfg.process_scale > 0 else 1.0
+        sx = (region.width / ref_w) * scale
+        sy = (region.height / ref_h) * scale
         for grp in groups:
             x1, y1, x2, y2 = grp.bbox
-            # in captura oglindita, axa X e inversata fata de ecran
-            if self.mirrored:
-                x1, x2 = ref_w - x2, ref_w - x1
             y1, y2 = min(y1, y2), max(y1, y2)
             grp.bbox = (
                 int(region.x + x1 * sx),

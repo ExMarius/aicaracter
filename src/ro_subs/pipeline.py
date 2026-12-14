@@ -167,13 +167,15 @@ def build_screen_groups(
         text = group_text(g)
         if not text or len(text) < 3:
             continue
-        # daca primul rand e un nume (vorbitor), il scoatem din text
+        # daca primul rand e un nume (vorbitor), il scoatem din text,
+        # dar pastram dreptunghiul complet (inclusiv numele) pentru plasare
+        full_bbox = group_bbox(g)
         speaker = ""
         if len(g) >= 2 and _is_speaker_candidate(g[0].text):
             speaker = clean_line(g[0].text)
             g = g[1:]
             text = group_text(g)
-        grp = TextGroup(lines=g, text=text, bbox=group_bbox(g), speaker=speaker)
+        grp = TextGroup(lines=g, text=text, bbox=full_bbox, speaker=speaker)
         if _CHOICE_RE.match(text) and len(text) < 90:
             grp.choice = True
         out.append(grp)

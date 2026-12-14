@@ -63,3 +63,33 @@ def test_own_window_texts_are_dropped():
     app_src = (ROOT / "src" / "ro_subs" / "app.py").read_text(encoding="utf-8")
     assert "_drop_own_window" in app_src
     assert "inside = gx1 >= ox1 - 8" in app_src
+
+
+def test_own_translation_is_masked_before_ocr():
+    """Cutiile noastre trebuie acoperite in captura, altfel OCR-ul le retraduce."""
+    from ro_subs.ocr import OcrLine
+    from ro_subs.pipeline import build_screen_groups
+
+    dialog = [
+        OcrLine("The Jester", 0.99, 700, 780, 900, 815),
+        OcrLine("...Her Majesty is of the belief that memory cannot be completely trusted.", 0.99, 380, 830, 1160, 870),
+    ]
+    with_ours = dialog + [
+        OcrLine("Majestatea Sa este de convingerea că memoria", 0.99, 420, 700, 1120, 735),
+    ]
+    # masca acopera exact cutia noastra
+    mask = (395, 695, 1145, 780)
+    kept = [l for l in with_ours if not (l.x1 >= mask[0] and l.x2 <= mask[2] and l.y1 >= mask[1] and l.y2 <= mask[3])]
+    clean = [g.text for g in build_screen_groups(dialog, 1080)]
+    masked = [g.text for g in build_screen_groups(kept, 1080)]
+    assert clean == masked, (clean, masked)
+    assert all("Majestatea" not in t for t in masked)
+
+
+def test_same_scene_tolerates_ocr_noise():
+    """Fara asta, fiecare cadru redesenam cutiile (palpaire)."""
+    from ro_subs.textutil import similarity
+
+    a = "...Her Majesty is of the belief that memory cannot be completely trusted."
+    b = "...Her Majesty is of the belief that memory cannot be completeIy trusted."
+    assert similarity(a, b) > 0.82

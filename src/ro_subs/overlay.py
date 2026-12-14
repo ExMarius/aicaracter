@@ -178,6 +178,7 @@ class Overlay:
             return
 
         self._last_key: tuple = ()
+        self.last_boxes: list[tuple[int, int, int, int]] = []
         self._keep_on_top()
 
     # ---------------------------------------------------------------- window
@@ -261,9 +262,11 @@ class Overlay:
 
         self.canvas.delete("all")
         self._sync_size()
-        # desenam de sus in jos, ca blocurile care se suprapun sa arate bine
-        for b in sorted((b for b in blocks if b.rect and b.translation), key=lambda b: b.rect[1]):
+        drawn = sorted((b for b in blocks if b.rect and b.translation), key=lambda b: b.rect[1])
+        for b in drawn:
             self._draw_block(b, show_original=show_original)
+        # dreptunghiurile ocupate (pentru mascarea din captura urmatoare)
+        self.last_boxes = [self._box_rect(b, show_original) for b in drawn]
 
     def _box_color(self) -> str:
         return self.bg
@@ -296,6 +299,21 @@ class Overlay:
             except Exception:  # noqa: BLE001
                 pass
         return self.x, self.y
+
+    def _box_rect(self, b: Block, show_original: bool) -> tuple[int, int, int, int]:
+        """Cutia (in coordonate de ECRAN) pe care o va ocupa traducerea.
+
+        Estimare generoasa: acopera si cazul in care textul se imparte pe
+        mai multe randuri, ca mascarea din captura sa prinda tot.
+        """
+        ox, oy = self._real_origin()
+        assert b.rect is not None
+        x1, y1, x2, y2 = b.rect
+        w = max(140, int((x2 - x1) * 1.7))
+        h = max(34, int((y2 - y1) * 2.6))
+        x = max(ox + 2, min((x1 + x2) // 2 - w // 2, ox + self.width - w - 2))
+        y = max(oy + 2, min(y1 - h - 4, oy + self.height - h - 2))
+        return x, y, x + w, y + h
 
     def _draw_block(self, b: Block, show_original: bool) -> None:
         assert b.rect is not None
@@ -371,6 +389,7 @@ class Overlay:
                 x + pad_x, ty, text=b.original[:160], anchor="nw",
                 fill=FG_ORIGINAL, font=self.f_small,
             )
+
 
     def show(self, visible: bool) -> None:
         self.visible = visible
