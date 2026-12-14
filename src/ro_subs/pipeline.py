@@ -13,7 +13,7 @@ from .glossary import postprocess, protect_terms, restore_terms
 from .layout import group_bbox, group_lines, group_text
 from .ocr import OcrEngine, OcrLine
 from .types import Block
-from .textutil import clean_line, is_noise, looks_like_sentence_end, similarity
+from .textutil import cache_key, clean_line, is_noise, looks_like_sentence_end, similarity
 from .translator import Translator, TranslateError
 
 log = logging.getLogger(__name__)
@@ -88,13 +88,15 @@ class Pipeline:
     def __init__(
         self,
         translator: Translator,
-        show_original: bool = True,
+        show_original: bool = False,
         min_group_score: float = 0.5,
+        max_groups: int = 5,
     ):
         self.ocr = OcrEngine()
         self.translator = translator
         self.show_original = show_original
         self.min_group_score = min_group_score
+        self.max_groups = max_groups
 
     # ------------------------------------------------------------------ ocr
     def read(self, frame_bgr: np.ndarray) -> list[OcrLine]:
@@ -112,11 +114,23 @@ class Pipeline:
         return postprocess(out)
 
     def blocks_for(self, groups: list[TextGroup]) -> list[Block]:
+        """Traduce grupurile; ce e deja in cache nu mai pleaca la server.
+
+        Ca sa nu blocam jocul, traducem maxim 3 texte noi pe cadru; restul
+        apar la urmatorul ciclu (sau instant, din cache).
+        """
         blocks: list[Block] = []
-        for grp in groups[:3]:
+        translated = 0
+        for grp in groups[: self.max_groups]:
+            protected, _ = protect_terms(grp.text)
+            cached = self.translator._cache_get(cache_key(protected)) is not None
+            if not cached and translated >= 3:
+                break
             tr = self.translate_group(grp.text)
             if not tr:
                 continue
+            if not cached:
+                translated += 1
             blocks.append(
                 Block(
                     speaker=grp.speaker,
@@ -127,6 +141,46 @@ class Pipeline:
                 )
             )
         return blocks
+
+
+# ====================================================== grupare „tot ecranul"
+def build_screen_groups(
+    lines: list[OcrLine], frame_height: int, max_blocks: int = 5
+) -> list["TextGroup"]:
+    """Traduce tot ecranul, nu doar caseta de dialog.
+
+    Apropiem liniile care stau pe acelasi rand (coloane de meniu, obiecte) si
+    grupam pe verticala ce e foarte aproape. Mergem de sus in jos, ca sa rămână
+    in panou textele principale.
+    """
+    usable = [l for l in lines if not is_noise(l.text.strip())]
+    # ignoram zona de sus (bara de sus a jocului: RT, Q, ping)
+    usable = [l for l in usable if l.y1 > frame_height * 0.04]
+
+    groups = group_lines(usable)
+    out = []
+    for g in groups:
+        text = group_text(g)
+        if not text or len(text) < 3:
+            continue
+        # daca primul rand e un nume (vorbitor), il scoatem din text
+        speaker = ""
+        if len(g) >= 2 and _is_speaker_candidate(g[0].text):
+            speaker = clean_line(g[0].text)
+            g = g[1:]
+            text = group_text(g)
+        grp = TextGroup(lines=g, text=text, bbox=group_bbox(g), speaker=speaker)
+        if _CHOICE_RE.match(text) and len(text) < 90:
+            grp.choice = True
+        out.append(grp)
+
+    # cele mai relevante: blocurile mari (dialog, descrieri) intai
+    def score(grp) -> float:
+        h = grp.bbox[3] - grp.bbox[1]
+        return h + min(len(grp.text), 200) * 0.6
+
+    out.sort(key=score, reverse=True)
+    return out[:max_blocks]
 
 
 class AsyncTranslator:

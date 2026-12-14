@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .glossary import postprocess, protect_terms, restore_terms
-from .pipeline import build_groups
+from .pipeline import build_groups, build_screen_groups
 from .textutil import is_noise
 
 
@@ -63,7 +63,13 @@ SAMPLE_RO = {
 }
 
 
-def run(image_path: str, out_dir: str, translate: bool = True, offline: bool = False) -> dict:
+def run(
+    image_path: str,
+    out_dir: str,
+    translate: bool = True,
+    offline: bool = False,
+    whole_screen: bool = False,
+) -> dict:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -74,7 +80,11 @@ def run(image_path: str, out_dir: str, translate: bool = True, offline: bool = F
 
     engine = OcrEngine()
     lines = engine.read(img_bgr)
-    groups = build_groups(lines, img_rgb.height)
+    groups = (
+        build_screen_groups(lines, img_rgb.height)
+        if whole_screen
+        else build_groups(lines, img_rgb.height)
+    )
 
     results = []
     if translate and offline:
@@ -186,8 +196,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default="preview_out", help="folderul pentru rezultate")
     ap.add_argument("--no-translate", action="store_true", help="doar OCR, fara traducere")
     ap.add_argument("--offline", action="store_true", help="fara internet: traduceri demo pentru captura de exemplu")
+    ap.add_argument("--whole", action="store_true", help="traduce tot ecranul (meniuri, obiecte), nu doar dialogul")
     args = ap.parse_args(argv)
-    data = run(args.image, args.out, translate=not args.no_translate, offline=args.offline)
+    data = run(
+        args.image,
+        args.out,
+        translate=not args.no_translate,
+        offline=args.offline,
+        whole_screen=args.whole,
+    )
     print(json.dumps(data["groups"], ensure_ascii=False, indent=2))
     print(f"\nImagini scrise in: {Path(args.out).resolve()}")
     return 0

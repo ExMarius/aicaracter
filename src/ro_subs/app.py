@@ -1,8 +1,15 @@
 """Aplicatia principala: fereastra mica de control + overlay de subtitrari.
 
+Rulezi dublu-click pe RoSubs si aplicatia:
+  - iti arata monitoarele si aplicatiile deschise (ca sa alegi sursa),
+  - daca gaseste fereastra jocului, o alege singura,
+  - traduce TOT ce apare pe ecranul ales: dialoguri, meniuri, obiecte, quest-uri,
+  - scrie traducerea intr-un panou peste joc, fara sa atinga jocul.
+
 Rulare:
-    pythonw -m ro_subs.app            # fara consola (dublu-click pe start.bat)
-    python  -m ro_subs.app --console  # cu log in consola
+    Rosubs.exe                      # executabilul (fara instalare)
+    python -m ro_subs.app --list    # ce monitoare / aplicatii vede
+    python -m ro_subs.app --quick   # fara fereastra de configurare
 """
 
 from __future__ import annotations
@@ -13,28 +20,108 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from dataclasses import dataclass
+from tkinter import ttk
 
 from .capture import Region, ScreenCapturer
 from .config import Config
-from .types import Block
 from .overlay import Overlay, RegionSelector, enable_dpi_awareness
-from .pipeline import AsyncTranslator, Pipeline, build_groups
+from .pipeline import AsyncTranslator, Pipeline, build_screen_groups
 from .translator import Translator
+from .types import Block
 from .win_util import (
     IS_WINDOWS,
     Hotkeys,
     active_window_title,
     find_window,
+    foreground_hwnd,
     is_foreground,
+    list_windows,
+    monitor_rects,
     window_rect,
+    window_title,
 )
 
 log = logging.getLogger("ro_subs")
 
+GAME_TITLES = ("genshin",)
 
+
+# =========================================================== surse de captura
+@dataclass
+class Source:
+    """Ce capturam: un monitor intreg, o fereastra (aplicatie) sau o zona libera."""
+
+    kind: str  # "monitor" | "window" | "region"
+    monitor: int = 1
+    hwnd: int | None = None
+    title: str = ""
+    region: Region | None = None
+
+    def label(self) -> str:
+        if self.kind == "monitor":
+            return f"{self.title or 'Monitor'} (toate aplicatiile)"
+        if self.kind == "window":
+            return f"{self.title}"
+        if self.region:
+            r = self.region
+            return f"Zona {r.width}×{r.height} la ({r.x},{r.y})"
+        return "Zona"
+
+
+def available_monitors() -> list[Source]:
+    """Monitoarele reale, ca surse de captura."""
+    out: list[Source] = []
+    rects = monitor_rects()
+    if rects:
+        for idx, (left, top, width, height) in enumerate(rects):
+            out.append(
+                Source(
+                    kind="monitor",
+                    monitor=idx + 1,
+                    title=f"Monitor {idx + 1} · {width}×{height}",
+                )
+            )
+        return out
+    try:
+        import mss
+
+        with mss.mss() as sct:
+            for idx, mon in enumerate(sct.monitors[1:], start=1):
+                out.append(
+                    Source(
+                        kind="monitor",
+                        monitor=idx,
+                        title=f"Monitor {idx} · {mon['width']}×{mon['height']}",
+                    )
+                )
+    except Exception as exc:  # noqa: BLE001
+        log.debug("nu pot citi monitoarele: %s", exc)
+    return out or [Source(kind="monitor", monitor=1, title="Ecranul principal")]
+
+
+def pick_default_source(cfg: Config) -> Source:
+    """Alege automat sursa: fereastra jocului > monitorul salvat > monitorul 1."""
+    if cfg.source == "window" and cfg.window_title:
+        found = find_window(cfg.window_title)
+        if found:
+            return Source(kind="window", hwnd=found[0], title=found[1])
+    for title in GAME_TITLES:
+        found = find_window(title)
+        if found:
+            return Source(kind="window", hwnd=found[0], title=found[1])
+    if cfg.source == "region" and cfg.region:
+        return Source(kind="region", region=Region(*cfg.region))
+    monitors = available_monitors()
+    for mon in monitors:
+        if mon.monitor == cfg.monitor:
+            return mon
+    return monitors[0] if monitors else Source(kind="monitor")
+
+
+# ================================================================ aplicatia
 class RoSubsApp:
-    def __init__(self, cfg: Config, root: tk.Tk):
+    def __init__(self, cfg: Config, root: tk.Tk, source: Source | None = None):
         self.cfg = cfg
         self.root = root
         self.paused = cfg.start_paused
@@ -49,15 +136,20 @@ class RoSubsApp:
         self._last_blocks_ts = 0.0
         self._want_visible = False
         self._manual_override = False
+        self._region_mask: tuple[int, int, int, int] | None = None
+
+        self.source = source or pick_default_source(cfg)
+        self.region = self.source.region
 
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-
         self.overlay = Overlay(
             root,
             sw,
             sh,
             width_ratio=cfg.overlay_width_ratio,
             bottom_margin=cfg.overlay_bottom_margin,
+            transparent=cfg.transparent_panel,
+            background=cfg.panel_bg,
         )
         self.overlay.f_ro.configure(size=cfg.font_size)
         self.overlay.f_speaker.configure(size=max(12, cfg.font_size - 5))
@@ -69,24 +161,25 @@ class RoSubsApp:
             cache_path=_cache_path(),
             proxy=cfg.proxy,
         )
-        self.pipeline = Pipeline(self.translator, show_original=cfg.show_original)
+        self.pipeline = Pipeline(
+            self.translator, show_original=cfg.show_original, max_groups=cfg.max_groups
+        )
         self.async_tr = AsyncTranslator(self.pipeline, self._on_blocks)
 
         self.capturer: ScreenCapturer | None = None
-        self.game_hwnd: int | None = None
-        self.region = Region(*cfg.region) if cfg.region else None
 
         self._build_panel()
         self._register_hotkeys()
 
         threading.Thread(target=self._capture_loop, daemon=True, name="capture").start()
+        threading.Thread(target=self._process_loop, daemon=True, name="ocr").start()
         self.root.after(100, self._tick)
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
 
     # ------------------------------------------------------------------ UI
     def _build_panel(self) -> None:
-        self.root.title("RoSubs - subtitrari Genshin in romana")
-        self.root.geometry("420x200+40+40")
+        self.root.title("RoSubs - traducere in romana")
+        self.root.geometry("470x300+40+40")
         self.root.configure(bg="#12151c")
         self.root.lift()
 
@@ -98,47 +191,193 @@ class RoSubsApp:
         style.configure("TButton", padding=6)
         style.configure("TLabel", background="#12151c", foreground="#e8e8e8")
         style.configure("TCheckbutton", background="#12151c", foreground="#e8e8e8")
+        style.configure("TLabelframe", background="#12151c", foreground="#ffd257")
+        style.configure("TLabelframe.Label", background="#12151c", foreground="#ffd257")
+        style.configure("TCombobox", padding=3)
 
-        title = tk.Label(
-            self.root,
-            text="RoSubs  •  EN ➜ RO",
-            font=("Segoe UI", 14, "bold"),
-            bg="#12151c",
-            fg="#ffd257",
-        )
-        title.pack(pady=(10, 2))
+        tk.Label(
+            self.root, text="RoSubs  •  EN ➜ RO", font=("Segoe UI", 14, "bold"),
+            bg="#12151c", fg="#ffd257",
+        ).pack(pady=(10, 0))
 
+        # --- alegerea sursei
+        box = ttk.LabelFrame(self.root, text=" Ce traduc? ")
+        box.pack(fill="x", padx=12, pady=8)
+
+        row = tk.Frame(box, bg="#12151c")
+        row.pack(fill="x", padx=8, pady=6)
+        self.combo_sources: dict[str, Source] = {}
+        self.source_var = tk.StringVar()
+        self.combo = ttk.Combobox(row, textvariable=self.source_var, state="readonly", width=38)
+        self.combo.pack(side="left", fill="x", expand=True)
+        self.combo.bind("<<ComboboxSelected>>", self._on_source_selected)
+        ttk.Button(row, text="↻", width=3, command=self.refresh_sources).pack(side="left", padx=(6, 0))
+
+        row2 = tk.Frame(box, bg="#12151c")
+        row2.pack(fill="x", padx=8, pady=(0, 8))
+        ttk.Button(row2, text="Alege zona (F7)", command=self.select_region).pack(side="left")
+        ttk.Button(row2, text="Tot ecranul", command=self.use_full_monitor).pack(side="left", padx=6)
+        self.var_auto = tk.BooleanVar(value=self.cfg.follow_game_window)
+        ttk.Checkbutton(
+            row2, text="Urmeaza jocul automat", variable=self.var_auto, command=self._toggle_follow
+        ).pack(side="left", padx=6)
+
+        # --- status + controale
         self.status_var = tk.StringVar(value="Pornesc...")
         tk.Label(
-            self.root, textvariable=self.status_var, bg="#12151c", fg="#9aa0aa", font=("Segoe UI", 9)
-        ).pack()
+            self.root, textvariable=self.status_var, bg="#12151c", fg="#9aa0aa", font=("Segoe UI", 9),
+            wraplength=440, justify="left",
+        ).pack(fill="x", padx=16)
 
-        row = tk.Frame(self.root, bg="#12151c")
-        row.pack(pady=8)
-        self.btn_toggle = ttk.Button(row, text="⏸  Pauza (F8)", command=self.toggle_pause)
+        row3 = tk.Frame(self.root, bg="#12151c")
+        row3.pack(pady=8)
+        self.btn_toggle = ttk.Button(row3, text="⏸  Pauza (F8)", command=self.toggle_pause)
         self.btn_toggle.pack(side="left", padx=4)
-        ttk.Button(row, text="Zona (F7)", command=self.select_region).pack(side="left", padx=4)
-        ttk.Button(row, text="Ieșire", command=self.quit).pack(side="left", padx=4)
+        ttk.Button(row3, text="Arata/ascunde (F6)", command=self.toggle_overlay).pack(side="left", padx=4)
+        ttk.Button(row3, text="Ieșire", command=self.quit).pack(side="left", padx=4)
 
-        row2 = tk.Frame(self.root, bg="#12151c")
-        row2.pack()
         self.var_orig = tk.BooleanVar(value=self.cfg.show_original)
         ttk.Checkbutton(
-            row2, text="Arata și textul original", variable=self.var_orig, command=self._toggle_original
-        ).pack(side="left", padx=4)
+            self.root, text="Arata și textul original sub traducere", variable=self.var_orig,
+            command=self._toggle_original,
+        ).pack()
 
         tk.Label(
             self.root,
-            text="F6 = arată/ascunde   •   F8 = pauză   •   F7 = zona dialogului   •   Ctrl+Esc = ieșire",
-            bg="#12151c",
-            fg="#6f7683",
-            font=("Segoe UI", 8),
+            text="F6 = arată/ascunde   •   F8 = pauză   •   F7 = zona   •   Ctrl+Esc = ieșire",
+            bg="#12151c", fg="#6f7683", font=("Segoe UI", 8),
         ).pack(side="bottom", pady=6)
 
-    def _toggle_original(self) -> None:
-        self.cfg.show_original = bool(self.var_orig.get())
-        self.pipeline.show_original = self.cfg.show_original
+        self.refresh_sources(keep_selection=True)
 
+    # ------------------------------------------------------- sursa de captura
+    def refresh_sources(self, keep_selection: bool = False) -> None:
+        """Reincarca lista de monitoare + aplicatii deschise."""
+        items: list[Source] = []
+        monitors = available_monitors()
+        items.extend(monitors)
+
+        windows = [
+            (h, t) for h, t in (list_windows() if IS_WINDOWS else [])
+            if "rosubs" not in t.lower() and t.lower() not in ("default ime", "msctfime ui")
+        ]
+        game_windows = [(h, t) for h, t in windows if any(g in t.lower() for g in GAME_TITLES)]
+        other = [(h, t) for h, t in windows if (h, t) not in game_windows]
+        # fereastra activa o punem prima intre „celelalte", e cel mai probabil ce vrei
+        fg = foreground_hwnd()
+        other.sort(key=lambda pair: (pair[0] != fg, pair[1].lower()))
+        for hwnd, title in (game_windows + other)[:14]:
+            label = f"🪟 {title[:46]}"
+            items.append(Source(kind="window", hwnd=hwnd, title=title))
+            items[-1].label = lambda s=items[-1], label=label: label  # type: ignore[method-assign]
+
+        if self.region:
+            items.append(Source(kind="region", region=self.region, title="Zona aleasa"))
+
+        current_label = None
+        self.combo_sources = {}
+        values = []
+        for src in items:
+            label = src.label()
+            base, n = label, 1
+            while label in self.combo_sources:
+                n += 1
+                label = f"{base} ({n})"
+            self.combo_sources[label] = src
+            values.append(label)
+            if (
+                src.kind == self.source.kind
+                and (src.hwnd == self.source.hwnd or src.monitor == self.source.monitor)
+            ):
+                current_label = label
+        self.combo["values"] = values
+        if keep_selection or not self.source_var.get():
+            self.source_var.set(current_label or (values[0] if values else ""))
+        self._update_status_for_source()
+
+    def _on_source_selected(self, _event=None) -> None:
+        src = self.combo_sources.get(self.source_var.get())
+        if not src:
+            return
+        self.source = src
+        self.region = src.region
+        self.cfg.source = src.kind
+        if src.kind == "monitor":
+            self.cfg.monitor = src.monitor
+            self.cfg.region = None
+        elif src.kind == "window":
+            self.cfg.window_title = src.title
+        elif src.kind == "region" and src.region:
+            self.cfg.region = [src.region.x, src.region.y, src.region.width, src.region.height]
+        self.cfg.save()
+        self._update_status_for_source()
+
+    def _update_status_for_source(self) -> None:
+        src = self.source
+        if src.kind == "window":
+            box = self._window_region()
+            where = f" · fereastra {box.width}×{box.height}" if box else " · fereastra nu e vizibila"
+            self.status_var.set(f"Traduc: {src.title[:50]}{where}")
+        elif src.kind == "monitor":
+            mons = available_monitors()
+            title = next((m.title for m in mons if m.monitor == src.monitor), "")
+            self.status_var.set(f"Traduc tot ce apare pe {title}")
+
+    def _toggle_follow(self) -> None:
+        self.cfg.follow_game_window = bool(self.var_auto.get())
+        self.cfg.save()
+
+    def use_full_monitor(self) -> None:
+        monitors = available_monitors()
+        src = next((m for m in monitors if m.monitor == self.source.monitor), monitors[0])
+        self.source = src
+        self.region = None
+        self.cfg.source = "monitor"
+        self.cfg.region = None
+        self.cfg.monitor = src.monitor
+        self.cfg.save()
+        self.refresh_sources(keep_selection=True)
+
+    def select_region(self) -> None:
+        box = RegionSelector(
+            self.root, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        ).run()
+        if not box:
+            return
+        self.region = Region(*box)
+        self.source = Source(kind="region", region=self.region)
+        self.cfg.source = "region"
+        self.cfg.region = list(box)
+        self.cfg.save()
+        self.status_var.set(f"Zona setata: {box[2]}×{box[3]} la ({box[0]},{box[1]})")
+        self._idle_rounds = 0
+        self.refresh_sources(keep_selection=True)
+
+    def _window_region(self) -> Region | None:
+        if self.source.kind != "window" or not self.source.hwnd:
+            return None
+        rect = window_rect(self.source.hwnd)
+        if rect:
+            return Region(*rect)
+        return None
+
+    def _current_region(self) -> Region | None:
+        """Zona de captura acum: fereastra urmarita sau zona/monitorul fix."""
+        box = self._window_region()
+        if box and box.width > 200 and box.height > 200:
+            return box
+        if self.source.kind == "window":
+            return None  # fereastra e inchisa -> nu capturam nimic
+        if self.region:
+            return self.region
+        if self.source.kind == "monitor":
+            cap = self.capturer
+            if cap:
+                mon = cap._sct.monitors[self.source.monitor]  # type: ignore[attr-defined]
+                return Region(mon["left"], mon["top"], mon["width"], mon["height"])
+        return None
+
+    # -------------------------------------------------------------- hotkeys
     def _register_hotkeys(self) -> None:
         self.hotkeys = Hotkeys()
         self.hotkeys.register(self.cfg.toggle_key, 0, "pauza")          # F8
@@ -148,7 +387,6 @@ class RoSubsApp:
 
     def _poll_hotkeys(self) -> None:
         for hid in self.hotkeys.poll():
-            # inregistrate in ordine: 1 = pauza, 2 = zona, 3 = arata/ascunde, 4 = iesire
             if hid == 1:
                 self.toggle_pause()
             elif hid == 2:
@@ -167,19 +405,14 @@ class RoSubsApp:
             self.overlay.show(False)
 
     def toggle_overlay(self) -> None:
-        """F6: arata/ascunde manual subtitrarea (ignora regula „doar peste joc")."""
+        """F6: arata/ascunde manual subtitrarea."""
         self._manual_override = not self._manual_override
         self.overlay.show(self._manual_override)
 
-    def select_region(self) -> None:
-        self.region = None  # capturam tot ecranul cat timp selecteaza
-        box = RegionSelector(self.root, self.root.winfo_screenwidth(), self.root.winfo_screenheight()).run()
-        if box:
-            self.region = Region(*box)
-            self.cfg.region = list(box)
-            self.cfg.save()
-            self.status_var.set(f"Zona setata: {box[2]}×{box[3]} la ({box[0]},{box[1]})")
-            self._idle_rounds = 0
+    def _toggle_original(self) -> None:
+        self.cfg.show_original = bool(self.var_orig.get())
+        self.pipeline.show_original = self.cfg.show_original
+        self.cfg.save()
 
     def _on_blocks(self, blocks: list[Block]) -> None:
         self.root.after(0, self._apply_blocks, blocks)
@@ -189,48 +422,52 @@ class RoSubsApp:
         self.overlay.update_blocks(blocks, show_original=self.cfg.show_original)
         if blocks:
             self._last_blocks_ts = time.time()
-        # vizibilitatea e decisa in _tick (doar cand jocul e in fata)
 
     def _game_in_front(self) -> bool:
         if not IS_WINDOWS:
-            return True  # fara Windows nu avem cum sa stim
-        if active_window_title().lower() in ("rosubs - subtitrari genshin in romana", "rosubs"):
-            return False
-        if self.game_hwnd is None:
             return True
-        return is_foreground(self.game_hwnd)
+        own_titles = ("rosubs - traducere in romana", "rosubs")
+        if active_window_title().lower() in own_titles:
+            return False
+        if self.source.kind == "window" and self.source.hwnd:
+            return is_foreground(self.source.hwnd)
+        return True
+
+    def _auto_follow_game(self) -> None:
+        """Daca sursa e un monitor si apare fereastra jocului, o urmarim."""
+        if not (IS_WINDOWS and self.cfg.follow_game_window):
+            return
+        if self.source.kind == "window" and self.source.hwnd and self._window_region():
+            return
+        found = find_window("Genshin") if self.cfg.follow_game_window else None
+        if found:
+            self.source = Source(kind="window", hwnd=found[0], title=found[1])
+            log.info("urmaresc fereastra jocului: %s", found[1])
+            self.refresh_sources(keep_selection=True)
 
     def _tick(self) -> None:
         if not self.running:
             return
         self._poll_hotkeys()
-        # subtitrarea se ascunde cand jocul nu e activ, dialogul a disparut
-        # de pe ecran sau suntem in pauza
+        self._auto_follow_game()
         fresh = bool(self._last_blocks) and (time.time() - self._last_blocks_ts) < 4.0
         self._want_visible = fresh and not self.paused and self._game_in_front()
         if self._want_visible != self.overlay.visible and not self._manual_override:
             self.overlay.show(self._want_visible)
-        if self._manual_override and not self._want_visible and not self._last_blocks:
-            self._manual_override = False  # dialog nou/ disparut -> revenim la automat
+        if self._manual_override and not self._last_blocks:
+            self._manual_override = False
         self.root.after(250, self._tick)
 
     # ---------------------------------------------------------------- loop
     def _ensure_capturer(self) -> ScreenCapturer | None:
         if self.capturer is None:
             try:
-                self.capturer = ScreenCapturer(monitor=self.cfg.monitor)
+                self.capturer = ScreenCapturer(monitor=self.source.monitor or 1)
             except Exception as exc:  # noqa: BLE001
                 log.error("captura de ecran indisponibila: %s", exc)
                 self.status_var_async("Captura de ecran indisponibila! Vezi consola.")
                 return None
         return self.capturer
-
-    def _current_region(self) -> Region | None:
-        if self.game_hwnd and IS_WINDOWS and self.cfg.follow_game_window and self.region is None:
-            rect = window_rect(self.game_hwnd)
-            if rect and rect[2] > 200 and rect[3] > 200:
-                return Region(*rect)
-        return self.region
 
     def _capture_loop(self) -> None:
         while self.running:
@@ -243,12 +480,11 @@ class RoSubsApp:
                 if cap is None:
                     time.sleep(2)
                     continue
-                if self.game_hwnd is None and IS_WINDOWS:
-                    found = find_window("Genshin")
-                    if found:
-                        self.game_hwnd = found[0]
-                        log.info("fereastra jocului: %s", found[1])
-                region = self._current_region() or cap.monitor_region()
+                region = self._current_region()
+                if region is None:
+                    self.status_var_async("Fereastra aleasa e inchisa sau ascunsa.")
+                    time.sleep(0.5)
+                    continue
                 frame = cap.grab(region)
                 if self.cfg.process_scale != 1.0:
                     import cv2
@@ -267,7 +503,7 @@ class RoSubsApp:
             time.sleep(max(0.0, self.cfg.interval - elapsed))
 
     def _process_loop(self) -> None:
-        """OCR ruleaza in alt thread decat captura, ca sa nu pierdem cadre."""
+        """OCR-ul ruleaza separat de captura, ca sa nu pierdem cadre."""
         while self.running:
             if self.paused or self._busy:
                 time.sleep(0.1)
@@ -282,11 +518,12 @@ class RoSubsApp:
             t0 = time.time()
             try:
                 lines = self.pipeline.read(frame)
-                groups = build_groups(lines, frame.shape[0])
+                groups = build_screen_groups(lines, frame.shape[0])
                 self.async_tr.submit(groups)
                 if groups:
                     self._idle_rounds = 0
-                    self.status_var_async(f"Text detectat: {groups[0].text[:38]}...")
+                    preview = groups[0].text[:40]
+                    self.status_var_async(f"{len(groups)} texte pe ecran · ex: {preview}")
                 else:
                     self._idle_rounds += 1
                     self.status_var_async("Fara text pe ecran")
@@ -294,7 +531,6 @@ class RoSubsApp:
                 log.debug("OCR: %s", exc)
             finally:
                 self._busy = False
-            # cand ecranul e gol, rarim OCR-ul ca sa nu incarcam calculatorul
             spent = time.time() - t0
             idle_extra = 0.0 if self._idle_rounds < 2 else min(1.2, 0.2 * self._idle_rounds)
             time.sleep(max(0.0, self._base_interval - spent + idle_extra))
@@ -324,23 +560,62 @@ def _cache_path():
     return DEFAULT_CONFIG_PATH.parent / "subs_cache.sqlite"
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Subtitrari live EN->RO pentru Genshin Impact")
-    ap.add_argument("--console", action="store_true", help="log in consola")
-    ap.add_argument("--debug", action="store_true", help="log detaliat")
-    args = ap.parse_args(argv)
+def _print_sources() -> None:
+    print("Monitoare:")
+    for m in available_monitors():
+        print(f"  [{m.monitor}] {m.title}")
+    if IS_WINDOWS:
+        print("\nFerestre deschise:")
+        for hwnd, title in list_windows()[:40]:
+            mark = " (activ)" if hwnd == foreground_hwnd() else ""
+            print(f"  {title}{mark}")
 
+
+def _setup_logging(debug: bool) -> None:
+    """Log in fisier (mereu) + consola, daca exista (exe-ul ruleaza fara consola)."""
+    from .config import DEFAULT_CONFIG_PATH
+
+    handlers: list[logging.Handler] = []
+    try:
+        fh = logging.FileHandler(DEFAULT_CONFIG_PATH.parent / "rosubs.log", encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        handlers.append(fh)
+    except Exception:  # noqa: BLE001
+        pass
+    if sys.stdout is not None:  # pythonw / exe fara consola nu au stdout
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        handlers.append(sh)
     logging.basicConfig(
-        level=logging.DEBUG if args.debug else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        handlers=[logging.StreamHandler(sys.stdout)],
+        level=logging.DEBUG if debug else logging.INFO,
+        handlers=handlers or [logging.NullHandler()],
+        force=True,
     )
 
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="RoSubs - traducere live EN->RO")
+    ap.add_argument("--debug", action="store_true", help="log detaliat")
+    ap.add_argument("--list", action="store_true", help="arata monitoarele si aplicatiile")
+    ap.add_argument("--quick", action="store_true", help="porneste direct, cu sursa automata")
+    args = ap.parse_args(argv)
+
+    _setup_logging(args.debug)
+
     enable_dpi_awareness()
+
+    if args.list:
+        _print_sources()
+        return 0
+
     cfg = Config.load()
-    root = tk.Tk()
-    app = RoSubsApp(cfg, root)
-    threading.Thread(target=app._process_loop, daemon=True, name="ocr").start()
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        log.error("nu pot deschide fereastra: %s", exc)
+        return 1
+    source = pick_default_source(cfg) if args.quick else None
+    RoSubsApp(cfg, root, source=source)
     root.mainloop()
     return 0
 

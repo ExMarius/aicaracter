@@ -68,6 +68,8 @@ class Overlay:
         bottom_margin: int = 96,
         font_family: str | None = None,
         click_through: bool = True,
+        transparent: bool = True,
+        background: str = BG,
     ):
         self.root = root
         self.screen_w = screen_width
@@ -81,11 +83,18 @@ class Overlay:
         self.top.withdraw()
         self.top.overrideredirect(True)
         self.top.attributes("-topmost", True)
-        self.top.configure(bg=BG)
-        try:
-            self.top.attributes("-alpha", 0.88)
-        except tk.TclError:
-            pass
+        self.bg = background
+        self.top.configure(bg=self.bg)
+        if transparent:
+            try:
+                self.top.attributes("-alpha", 0.88)  # vezi prin panou
+            except tk.TclError:
+                pass
+        else:
+            try:
+                self.top.attributes("-alpha", 1.0)  # panou opac, text mult mai lizibil
+            except tk.TclError:
+                pass
 
         family = font_family or self._pick_font()
         base = 21
@@ -95,7 +104,7 @@ class Overlay:
 
         self.text = tk.Text(
             self.top,
-            bg=BG,
+            bg=self.bg,
             fg=FG_TRANSLATION,
             bd=0,
             highlightthickness=0,

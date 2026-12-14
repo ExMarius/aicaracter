@@ -25,14 +25,19 @@ DEFAULT_CONFIG_PATH = config_dir() / "config.json"
 
 @dataclass
 class Config:
+    # sursa: "monitor" (tot ecranul), "window" (urmarim aplicatia) sau "region"
+    source: str = "auto"
+    window_title: str = ""
     # zona de captura (coordonate fizice). None = tot ecranul principal
     region: list[int] | None = None
     monitor: int = 1
     # procesare
     interval: float = 0.6          # secunde intre capturi
     process_scale: float = 0.67    # redimensionare inainte de OCR (viteza)
-    show_original: bool = True     # arata si textul englez sub traducere
+    show_original: bool = False    # textul englez sub traducere (implicit: doar romana)
     auto_hide: bool = True         # ascunde overlay-ul cand nu e text
+    transparent_panel: bool = False  # True = panou translucid; False = panou opac (lizibil)
+    panel_bg: str = "#0d0d12"
     overlay_width_ratio: float = 0.74
     overlay_bottom_margin: int = 90
     font_size: int = 21

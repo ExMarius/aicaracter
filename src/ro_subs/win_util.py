@@ -80,6 +80,67 @@ def bring_to_front(hwnd: int) -> None:
         log.debug("nu pot aduce fereastra in fata: %s", exc)
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def monitor_rects() -> list[tuple[int, int, int, int]]:
+    """Dreptunghiurile monitoarelor, in pixeli fizici (0 = tot ecranul virtual)."""
+    if not IS_WINDOWS:
+        return []
+    monitors = []
+    MONITORENUMPROC = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+    )
+
+    def _cb(hmon, _hdc, _rect, _data):
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if USER32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            r = info.rcMonitor
+            monitors.append((r.left, r.top, r.right - r.left, r.bottom - r.top))
+        return True
+
+    USER32.EnumDisplayMonitors(None, None, MONITORENUMPROC(_cb), 0)
+    return monitors
+
+
+def foreground_hwnd() -> int:
+    return int(USER32.GetForegroundWindow()) if IS_WINDOWS else 0
+
+
+def window_title(hwnd: int) -> str:
+    if not IS_WINDOWS or not hwnd:
+        return ""
+    length = USER32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(length + 1)
+    USER32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value
+
+
+def list_windows() -> list[tuple[int, str]]:
+    """Ferestre vizibile, cu titlu (pentru selectia aplicatiei)."""
+    if not IS_WINDOWS:
+        return []
+    out: list[tuple[int, str]] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _enum(hwnd, _lparam):
+        if USER32.IsWindowVisible(hwnd):
+            title = window_title(hwnd)
+            if title.strip() and USER32.GetWindow(hwnd, 4) == 0:  # GW_OWNER == 0
+                out.append((int(hwnd), title))
+        return True
+
+    USER32.EnumWindows(_enum, 0)
+    return out
+
+
 def active_window_title() -> str:
     if not IS_WINDOWS:
         return ""
