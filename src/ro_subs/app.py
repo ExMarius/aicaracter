@@ -136,6 +136,8 @@ class RoSubsApp:
         self._last_blocks_ts = 0.0
         self._want_visible = False
         self._manual_override = False
+        self._overlay_hold_until = 0.0
+        self._translate_ok: bool | None = None
         self._region_mask: tuple[int, int, int, int] | None = None
         self._last_frame_size: tuple[int, int] = (0, 0)
         self.mirrored = False
@@ -177,6 +179,7 @@ class RoSubsApp:
 
         threading.Thread(target=self._capture_loop, daemon=True, name="capture").start()
         threading.Thread(target=self._process_loop, daemon=True, name="ocr").start()
+        threading.Thread(target=self._check_translation, daemon=True, name="health").start()
         self.root.after(100, self._tick)
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
 
@@ -443,9 +446,12 @@ class RoSubsApp:
             self.overlay.show(False)
 
     def toggle_overlay(self) -> None:
-        """F6: arata/ascunde manual subtitrarea."""
-        self._manual_override = not self._manual_override
-        self.overlay.show(self._manual_override)
+        """F6: arata/ascunde manual cutiile de traducere."""
+        self._manual_override = not self.overlay.visible
+        self.overlay.show(not self.overlay.visible)
+        self.status_var.set(
+            "Traducere: ARATATA" if self.overlay.visible else "Traducere: ASCUNSA (F6)"
+        )
 
     def _demo_blocks(self) -> list[Block]:
         """Un text de test, asezat in mijlocul monitorului ales."""
@@ -458,22 +464,25 @@ class RoSubsApp:
         y = region.y + int(region.height * 0.42)
         return [
             Block(
-                speaker="RoSubs · test",
+                speaker="RoSubs · TEST",
                 original="When Irmsinul was burned... the Pyro Gnosis was reduced to ashes along with it.",
-                translation="Când a fost ars Irmsinul... Gnosisul Pyro a fost redus la cenușă odată cu el.",
+                translation="TEST RoSubs — Când a fost ars Irmsinul... Gnosisul Pyro a fost redus la cenușă odată cu el.",
                 rect=(x, y, x + w, y + 60),
             )
         ]
 
     def show_test(self) -> None:
-        """Afiseaza imediat o traducere de test - verificare ca overlay-ul se vede."""
+        """Afiseaza o cutie de test: verifica daca overlay-ul e vizibil."""
         self.overlay.show(True)
         self.overlay.update_blocks(self._demo_blocks(), show_original=True, mirror=False)
-        self.status_var.set("Test: ar trebui sa vezi textul de test pe ecran.")
-        self.root.after(12000, lambda: self.overlay.update_blocks([], False, False))
+        self.status_var.set(
+            "TEST: vezi cutia cu «TEST RoSubs»? Daca nu, e problema de desenare."
+        )
+        self.root.after(12000, lambda: (self.overlay.update_blocks([], False, False),
+                                        self.overlay.show(False)))
 
     def show_preview(self) -> None:
-        """Deseneaza traducerile lui Ultimelor 5 secunde, ca sa vezi ca merg."""
+        """O captura ACUM: OCR + traducere + afisare (test complet, sincron)."""
         region = self._current_region()
         if region is None:
             self.status_var.set("Alege intai un monitor sau o aplicatie.")
@@ -519,6 +528,21 @@ class RoSubsApp:
         )
         if blocks:
             self._last_blocks_ts = time.time()
+            self._overlay_hold_until = time.time() + 6.0
+            if not self.overlay.visible:
+                self.overlay.show(True)
+
+    def _check_translation(self) -> None:
+        """La pornire verificam daca traducerea chiar merge; scriem in fereastra."""
+        ok, info = self.translator.health_check()
+        self._translate_ok = ok
+        if ok:
+            self.status_var_async(f"Traducerea merge (test: „{info}”)")
+        else:
+            self.status_var_async(
+                f"Traducerea NU merge: {info[:110]} — OCR-ul functioneaza, dar "
+                "textul nu poate fi tradus acum."
+            )
 
     def _game_in_front(self) -> bool:
         if not IS_WINDOWS:
@@ -548,12 +572,14 @@ class RoSubsApp:
             return
         self._poll_hotkeys()
         self._auto_follow_game()
-        fresh = bool(self._last_blocks) and (time.time() - self._last_blocks_ts) < 6.0
-        self._want_visible = fresh and not self.paused and self._game_in_front()
-        if self._want_visible != self.overlay.visible and not self._manual_override:
-            self.overlay.show(self._want_visible)
-        if self._manual_override and not self._last_blocks:
-            self._manual_override = False
+        # traducerea se vede ATATA TIMP cat textul e proaspat pe ecran.
+        # (fereastra noastra de control poate avea focusul - nu conteaza)
+        fresh = bool(self._last_blocks) and (time.time() - self._last_blocks_ts) < 5.0
+        visible_now = fresh and not self.paused
+        if visible_now and not self.overlay.visible:
+            self.overlay.show(True)
+        elif not visible_now and self.overlay.visible and not self._manual_override:
+            self.overlay.show(False)
         self.root.after(250, self._tick)
 
     # ---------------------------------------------------------------- loop
@@ -629,8 +655,11 @@ class RoSubsApp:
                 self.async_tr.submit(groups, signature=(frame.shape[1], frame.shape[0], self.source.kind))
                 if groups:
                     self._idle_rounds = 0
-                    preview = groups[0].text[:36]
-                    self.status_var_async(f"{len(groups)} texte · {preview}…")
+                    preview = groups[0].text[:34]
+                    suffix = ""
+                    if self._translate_ok is False:
+                        suffix = "  ⚠ traducerea nu merge (vezi mesajul de sus)"
+                    self.status_var_async(f"{len(groups)} texte · {preview}…{suffix}")
                     log.info("OCR: %d texte, primul: %r", len(groups), preview)
                 else:
                     self._idle_rounds += 1

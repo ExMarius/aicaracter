@@ -111,7 +111,8 @@ class Pipeline:
             out = self.translator.translate(protected)
         except TranslateError as exc:
             log.warning("traducere esuata: %s", exc)
-            return ""
+            # aratam originalul in cutie, ca utilizatorul sa stie ca OCR-ul merge
+            return text
         out = restore_terms(out, mapping)
         return postprocess(out)
 

@@ -40,8 +40,6 @@ class Config:
     panel_bg: str = "#0b0b10"      # culoarea cutiilor de traducere
     panel_opacity: float = 0.78    # 0.0 transparent .. 1.0 opac
     mirror_fix: bool = True        # corecteaza capturile oglindite (DXGI flip)
-    overlay_width_ratio: float = 0.74
-    overlay_bottom_margin: int = 90
     font_size: int = 18
     # traducere
     source_lang: str = "en"

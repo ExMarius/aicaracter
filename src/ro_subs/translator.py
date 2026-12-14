@@ -63,6 +63,7 @@ class Translator:
 
         self._lock = threading.Lock()
         self._last_call = 0.0
+        self.last_error: str | None = None
         self._mem: dict[str, str] = {}
         self._db: sqlite3.Connection | None = None
         if cache_path:
@@ -123,12 +124,19 @@ class Translator:
             "q": text,
         }
         last_err: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(4):
             host = GOOGLE_HOSTS[attempt % len(GOOGLE_HOSTS)]
             try:
                 r = self.session.get(
                     f"https://{host}{GOOGLE_PATH}", params=params, timeout=self.timeout
                 )
+                if r.status_code in (403, 429):
+                    self.last_error = (
+                        f"Google Translate a refuzat cererea ({r.status_code}). "
+                        "Incearca mai tarziu sau seteaza un proxy."
+                    )
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
                 r.raise_for_status()
                 data = r.json()
                 parts = [s.get("trans", "") for s in data.get("sentences", [])]
@@ -137,12 +145,22 @@ class Translator:
                     raise TranslateError(f"raspuns gol pentru: {text[:60]!r}")
                 if use_cache:
                     self._cache_put(key, text, out)
+                self.last_error = None
                 return out
             except Exception as exc:  # noqa: BLE001 - reincercam orice eroare de retea
                 last_err = exc
                 log.debug("traducere esuata (incercarea %s): %s", attempt + 1, exc)
                 time.sleep(0.6 * (attempt + 1))
-        raise TranslateError(f"Nu am putut traduce: {last_err}")
+        self.last_error = f"Nu am putut traduce ({last_err}). Verifica internetul."
+        raise TranslateError(self.last_error)
+
+    def health_check(self) -> tuple[bool, str]:
+        """Test rapid: chiar putem traduce acum?"""
+        try:
+            out = self.translate("Hello, traveler.", use_cache=False)
+            return True, out
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
 
     def close(self) -> None:
         if self._db:

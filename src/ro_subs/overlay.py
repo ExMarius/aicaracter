@@ -23,6 +23,7 @@ FG_TRANSLATION = "#ffffff"
 FG_SPEAKER = "#ffd257"
 FG_ORIGINAL = "#9aa0aa"
 FG_CHOICE = "#8fd3ff"
+FG_BORDER = "#2a2f3a"
 
 
 def enable_dpi_awareness() -> None:
@@ -63,15 +64,34 @@ def _make_click_through(window: tk.Misc, enabled: bool = True) -> None:
         log.debug("click-through indisponibil: %s", exc)
 
 
+def _make_colorkey_transparent(window: tk.Misc, color: str) -> bool:
+    """Transparenta pe pixeli: tot ce are culoarea `color` devine invizibil.
+
+    Asa fereastra poate fi mare cat ecranul, iar jocul se vede perfect printre
+    cutiile de traducere. (LWA_COLORKEY; mult mai stabil decat -alpha pe GPU-uri.)
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        r, g, b = (int(color[i : i + 2], 16) for i in (1, 3, 5))
+        colorkey = r | (g << 8) | (b << 16)  # COLORREF e 0x00BBGGRR
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED)
+        return bool(user32.SetLayeredWindowAttributes(hwnd, colorkey, 0, 0x00000001))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("transparenta pe pixeli indisponibila: %s", exc)
+        return False
+
+
 class Overlay:
     """Deseneaza traducerea EXACT peste textul original din joc.
 
-    Doua moduri:
-      - "overlay"  : un dreptunghi mic peste fiecare text (lizibil, nu acopera jocul)
-      - "in-place" : scriem traducerea peste randul englez, in acelasi loc
-
-    Fereastra e mereu deasupra, fara rama, fara focus si (pe Windows)
-    click-through, deci poti juca in continuare.
+    Fereastra e mare cat tot desktopul, dar TRANSPARENTA: se vad doar cutiile
+    desenate peste texte. E mereu deasupra si click-through (nu fura click-uri).
     """
 
     def __init__(
@@ -83,103 +103,100 @@ class Overlay:
         height: int,
         mode: str = "overlay",
         bg: str = "#0b0b10",
-        alpha: float = 0.78,
+        alpha: float = 0.85,
         click_through: bool = True,
         font_family: str | None = None,
     ):
         self.root = root
         self.x = x
         self.y = y
-        self.width = width
-        self.height = height
+        self.width = max(200, width)
+        self.height = max(200, height)
         self.mode = mode
         self.bg = bg
         self.alpha = alpha
         self.visible = False
         self._manual = False
+        self._drawn: list[int] = []
 
         self.top = tk.Toplevel(root)
         self.top.withdraw()
         self.top.overrideredirect(True)
         self.top.attributes("-topmost", True)
         self.top.configure(bg=self.bg)
-        # fereastra acopera TOT desktopul; continutul e desenat doar peste text
         self._place_window()
 
         try:
             self.canvas = tk.Canvas(
-                self.top,
-                bg=self.bg,
-                highlightthickness=0,
-                bd=0,
-                width=width,
-                height=height,
+                self.top, bg=self.bg, highlightthickness=0, bd=0,
+                width=self.width, height=self.height,
             )
-        except tk.TclError:  # nu exista display (test headless)
+            self.canvas.pack(fill="both", expand=True)
+        except tk.TclError as exc:  # fara display / eroare Tk
+            log.error("nu pot crea panoul de traducere: %s", exc)
             self.canvas = None
-            return
 
-        # fereastra opaca functioneaza pe orice Windows/GPU (layered+alpha si
-        # click-through nu se combina bine pe unele placi video).
-        # Transparenta vine din faptul ca desenam DOAR peste textul tradus.
-        try:
-            self.top.attributes("-alpha", 1.0)
-        except tk.TclError:
-            pass
-        self.canvas.pack(fill="both", expand=True)
+        # transparenta PE PIXELI: culoarea de fundal devine invizibila,
+        # raman doar dreptunghiurile/textul desenat (cheia = culoarea `bg`)
+        self.colorkey_ok = False
+        if IS_WINDOWS:
+            self.top.update_idletasks()
+            self.colorkey_ok = _make_colorkey_transparent(self.top, self.bg)
+        if not self.colorkey_ok:
+            try:
+                self.top.attributes("-alpha", 0.96)
+            except tk.TclError:
+                pass
 
         family = font_family or self._pick_font()
-        base = 18
-        self.f_ro = tkfont.Font(family=family, size=base, weight="bold")
-        self.f_speaker = tkfont.Font(family=family, size=max(10, base - 3), weight="bold")
+        self.f_ro = tkfont.Font(family=family, size=17, weight="bold")
+        self.f_speaker = tkfont.Font(family=family, size=13, weight="bold")
+        self.f_small = tkfont.Font(family=family, size=11)
 
-        self.top.update_idletasks()
         if click_through:
             _make_click_through(self.top)
+        if self.canvas is None:
+            return
 
         self._last_key: tuple = ()
-        self._drawn: list[int] = []
-        self._move_to_bottom()
         self._keep_on_top()
 
+    # ---------------------------------------------------------------- window
     def _place_window(self) -> None:
-        if self.x < 0 or self.y < 0:
-            if IS_WINDOWS:
-                try:
-                    user32 = ctypes.windll.user32
-                    hwnd = user32.GetParent(self.top.winfo_id()) or self.top.winfo_id()
-                    user32.SetWindowPos(hwnd, 0, self.x, self.y, self.width, self.height, 0x0040)
-                    return
-                except Exception:  # noqa: BLE001
-                    pass
-        self.top.geometry(f"{self.width}x{self.height}+{max(0, self.x)}+{max(0, self.y)}")
+        if IS_WINDOWS and (self.x != 0 or self.y != 0):
+            try:
+                user32 = ctypes.windll.user32
+                hwnd = user32.GetParent(self.top.winfo_id()) or self.top.winfo_id()
+                user32.SetWindowPos(hwnd, 0, self.x, self.y, self.width, self.height, 0x0040)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        self.top.geometry(f"{self.width}x{self.height}+{self.x}+{self.y}")
 
-    def _move_to_bottom(self) -> None:
-        """Lasam fereastra in spatele celorlalte: cand nu e nimic de tradus,
-        nu acopera nimic si nu blocheaza click-urile (desi e click-through)."""
-        if not IS_WINDOWS:
-            return
+    def _keep_on_top(self) -> None:
+        if self.visible:
+            try:
+                self.top.attributes("-topmost", True)
+                self.top.lift()
+            except tk.TclError:
+                pass
         try:
-            user32 = ctypes.windll.user32
-            hwnd = user32.GetParent(self.top.winfo_id()) or self.top.winfo_id()
-            HWND_BOTTOM = 1
-            SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
-            user32.SetWindowPos(
-                hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
-            )
-        except Exception:  # noqa: BLE001
+            self.root.after(1200, self._keep_on_top)
+        except tk.TclError:
             pass
 
-    # ------------------------------------------------------------------ fonts
     def set_font_size(self, size: int) -> None:
-        self.f_ro.configure(size=max(10, int(size)))
-        self.f_speaker.configure(size=max(9, int(size) - 3))
+        size = max(10, int(size))
+        try:
+            self.f_ro.configure(size=size)
+            self.f_speaker.configure(size=max(9, size - 3))
+            self.f_small.configure(size=max(8, size - 5))
+        except tk.TclError:
+            pass
 
     @staticmethod
     def _pick_font() -> str:
-        if IS_WINDOWS:
-            return "Segoe UI"
-        return "DejaVu Sans"
+        return "Segoe UI" if IS_WINDOWS else "DejaVu Sans"
 
     # ------------------------------------------------------------------ draw
     def _wrap(self, text: str, max_width: int, font: tkfont.Font) -> list[str]:
@@ -203,67 +220,67 @@ class Overlay:
         show_original: bool = False,
         mirror: bool = False,
     ) -> None:
-        """Redeseneaza toate traducerile. blocks au `rect` in coordonate de ecran."""
         key = (
             tuple(
                 (b.speaker, b.translation, b.choice, b.rect, b.original if show_original else "")
                 for b in blocks
             ),
-            show_original,
-            mirror,
-            self.mode,
+            show_original, mirror, self.mode,
         )
-        if key == self._last_key:
+        if self.canvas is None or key == self._last_key:
             return
         self._last_key = key
 
-        if self.canvas is None:
-            return
         self.canvas.delete("all")
         for b in blocks:
             if not b.rect or not b.translation:
                 continue
-            self._draw_block(b, show_original=show_original, mirror=mirror)
-        self.top.update_idletasks()
+            self._draw_block(b, show_original=show_original)
 
-    def _draw_block(self, b: Block, show_original: bool, mirror: bool) -> None:
+    def _box_color(self) -> str:
+        return self.bg
+
+    def _draw_block(self, b: Block, show_original: bool) -> None:
         assert b.rect is not None
         x1, y1, x2, y2 = b.rect
-        w = max(60, x2 - x1)
-        pad = 6
+        # coordonate relative la fereastra overlay
+        x1 -= self.x
+        y1 -= self.y
+        x2 -= self.x
+        y2 -= self.y
+        w = max(120, x2 - x1)
 
-        text = b.translation
-        if b.choice:
-            text = "▸ " + text
-
-        # cand e mult text, il lasam sa curga in jos (peste zona de dialog)
-        lines = self._wrap(text, w - 2 * pad, self.f_ro)
+        text = ("▸ " if b.choice else "") + b.translation
+        pad_x, pad_y = 8, 4
+        lines = self._wrap(text, w - 2 * pad_x, self.f_ro)
         line_h = self.f_ro.metrics("linespace") + 2
-        box_h = len(lines) * line_h + pad + 2
+        box_h = len(lines) * line_h + 2 * pad_y
+        if b.speaker:
+            box_h += self.f_speaker.metrics("linespace")
+        if show_original:
+            box_h += self.f_small.metrics("linespace")
+
+        x, y = x1 - 4, y1 - 3
         if self.mode == "in-place":
-            box_h = max(box_h, y2 - y1)  # acoperim textul englez
+            box_h = max(box_h, y2 - y1 + 6)
 
-        x = x1 - 2
-        y = y1 - 2
-        if mirror:  # text oglindit -> il punem in acelasi dreptunghi, aliniat dreapta
-            x = max(0, x - 30)
-
-        # cutia acopera doar textul tradus, nu tot ecranul
-        self.canvas.create_rectangle(x, y, x + w, y + box_h, fill=self.bg, outline="#2a2f3a")
-        ty = y + pad // 2
+        # cutia are EXACT culoarea de fundal -> este "gaura" transparenta cu text
+        self.canvas.create_rectangle(x, y, x + w, y + box_h, fill=self.bg, outline=FG_BORDER)
+        ty = y + pad_y
         if b.speaker:
             self.canvas.create_text(
-                x + pad, ty, text=b.speaker, anchor="nw", fill=FG_SPEAKER, font=self.f_speaker
+                x + pad_x, ty, text=b.speaker, anchor="nw", fill=FG_SPEAKER, font=self.f_speaker
             )
             ty += self.f_speaker.metrics("linespace")
         for line in lines:
             self.canvas.create_text(
-                x + pad, ty, text=line, anchor="nw", fill=FG_TRANSLATION, font=self.f_ro
+                x + pad_x, ty, text=line, anchor="nw", fill=FG_TRANSLATION, font=self.f_ro
             )
             ty += line_h
         if show_original and b.original:
             self.canvas.create_text(
-                x + pad, ty, text=b.original[:150], anchor="nw", fill=FG_ORIGINAL, font=self.f_speaker
+                x + pad_x, ty, text=b.original[:160], anchor="nw",
+                fill=FG_ORIGINAL, font=self.f_small,
             )
 
     def show(self, visible: bool) -> None:
@@ -274,44 +291,27 @@ class Overlay:
             self.top.deiconify()
             self.top.attributes("-topmost", True)
             self.top.lift()
-            self._last_key = ()  # redeseneaza la urmatoarea actualizare
+            self._last_key = ()
         else:
             self.canvas.delete("all")
             self.top.withdraw()
-            self._move_to_bottom()
 
     def toggle(self) -> bool:
         self.show(not self.visible)
         return self.visible
 
-    def set_click_through(self, enabled: bool) -> None:
-        if self.canvas is not None:
-            _make_click_through(self.top, enabled=enabled)
-
-    def _keep_on_top(self) -> None:
-        """Reasezam fereastra in fata la fiecare 1.5s: unele jocuri o trimit in spate."""
-        if self.visible and self.canvas is not None:
-            try:
-                self.top.attributes("-topmost", True)
-                if self._last_key:
-                    self.top.lift()
-            except tk.TclError:
-                pass
-        try:
-            self.root.after(1500, self._keep_on_top)
-        except tk.TclError:
-            pass
-
     def clear(self) -> None:
-        if self.canvas is not None:
-            self.canvas.delete("all")
+        if self.canvas is None:
+            return
+        self.canvas.delete("all")
         self._last_key = ()
 
 
 class RegionSelector:
     """Trage un dreptunghi peste ecran. Rezultatul e in pixeli fizici.
 
-    rect = (x, y, width, height): monitorul ales (sau tot desktopul virtual).
+    rect = (x, y, width, height) = monitorul ales (sau tot desktopul virtual).
+    Fereastra e normala (nu overrideredirect), ca sa functioneze pe orice Windows.
     """
 
     def __init__(self, root: tk.Tk, x: int = 0, y: int = 0, width: int | None = None,
@@ -319,69 +319,86 @@ class RegionSelector:
         self.root = root
         self.x = x
         self.y = y
-        self.sw = width or root.winfo_screenwidth()
-        self.sh = height or root.winfo_screenheight()
+        self.sw = int(width or root.winfo_screenwidth())
+        self.sh = int(height or root.winfo_screenheight())
         self.result: tuple[int, int, int, int] | None = None
-
-    def _place(self, sel: tk.Toplevel) -> None:
-        if IS_WINDOWS and (self.x < 0 or self.y < 0):
-            try:
-                user32 = ctypes.windll.user32
-                hwnd = user32.GetParent(sel.winfo_id()) or sel.winfo_id()
-                # SetWindowPos: x, y pot fi negative (monitor la stanga/sus)
-                user32.SetWindowPos(hwnd, 0, self.x, self.y, self.sw, self.sh, 0x0040)
-                return
-            except Exception:  # noqa: BLE001
-                pass
-        sel.geometry(f"{self.sw}x{self.sh}+{self.x}+{self.y}")
 
     def run(self) -> tuple[int, int, int, int] | None:
         sel = tk.Toplevel(self.root)
-        sel.overrideredirect(True)
+        sel.title("Alege zona de tradus")
         sel.attributes("-topmost", True)
         sel.configure(bg="#101418")
+        sel.overrideredirect(False)
+        sel.resizable(False, False)
         try:
-            sel.attributes("-alpha", 0.55)
+            sel.attributes("-fullscreen", False)
         except tk.TclError:
             pass
-        self._place(sel)
+        sel.geometry(f"{self.sw}x{self.sh}+{self.x}+{self.y}")
+        if IS_WINDOWS:
+            try:
+                user32 = ctypes.windll.user32
+                hwnd = user32.GetParent(sel.winfo_id()) or sel.winfo_id()
+                # punem fereastra exact pe monitorul ales (inclusiv coordonate negative)
+                user32.SetWindowPos(hwnd, -1, self.x, self.y, self.sw, self.sh, 0x0040)
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            sel.geometry(f"{self.sw}x{self.sh}+{max(0, self.x)}+{max(0, self.y)}")
 
-        canvas = tk.Canvas(sel, bg="#101418", highlightthickness=0, cursor="crosshair")
+        try:
+            sel.attributes("-alpha", 0.35)
+        except tk.TclError:
+            pass
+
+        frame = tk.Frame(sel, bg="#101418", highlightthickness=0, bd=0)
+        frame.pack(fill="both", expand=True)
+        canvas = tk.Canvas(frame, bg="#101418", highlightthickness=0, bd=0, cursor="crosshair")
         canvas.pack(fill="both", expand=True)
+
+        cw, ch = self.sw, self.sh
         canvas.create_text(
-            self.sw // 2,
-            44,
-            text="Trage un dreptunghi peste zona dorita.\n"
-            "Enter = tot ecranul afisat aici, Esc = anuleaza.",
-            fill="#ffffff",
-            font=("Segoe UI", 16, "bold"),
-            justify="center",
+            cw // 2, 60,
+            text="Trage cu mouse-ul un dreptunghi peste zona de tradus.\n"
+                 "ENTER = tot ecranul, ESC = anuleaza, click dreapta = anuleaza",
+            fill="#ffffff", font=("Segoe UI", 20, "bold"), justify="center",
+        )
+        hint = canvas.create_text(
+            cw // 2, ch - 60, text="", fill="#ffd257", font=("Segoe UI", 18, "bold"),
         )
 
-        state = {"x0": 0, "y0": 0, "rect": None}
+        st = {"x0": 0, "y0": 0, "rect": None, "drawing": False}
 
         def on_press(e):
-            state["x0"], state["y0"] = e.x, e.y
-            if state["rect"]:
-                canvas.delete(state["rect"])
-            state["rect"] = canvas.create_rectangle(
-                e.x, e.y, e.x, e.y, outline="#ffd257", width=3
+            st["x0"], st["y0"] = e.x, e.y
+            st["drawing"] = True
+            if st["rect"]:
+                canvas.delete(st["rect"])
+            st["rect"] = canvas.create_rectangle(
+                e.x, e.y, e.x + 1, e.y + 1, outline="#ffd257", width=4,
             )
 
         def on_drag(e):
-            if state["rect"]:
-                canvas.coords(state["rect"], state["x0"], state["y0"], e.x, e.y)
+            if not st["drawing"] or not st["rect"]:
+                return
+            canvas.coords(st["rect"], st["x0"], st["y0"], e.x, e.y)
+            canvas.itemconfigure(
+                hint, text=f"{abs(e.x - st['x0'])} × {abs(e.y - st['y0'])} px"
+            )
 
-        def on_release(e):
-            x1, y1, x2, y2 = state["x0"], state["y0"], e.x, e.y
-            if abs(x2 - x1) < 40 or abs(y2 - y1) < 20:
-                self.result = (self.x, self.y, self.sw, self.sh)
+        def finish(e=None):
+            if not st["drawing"]:
+                return
+            st["drawing"] = False
+            ex, ey = (e.x, e.y) if e is not None else (st["x0"], st["y0"])
+            w, h = abs(ex - st["x0"]), abs(ey - st["y0"])
+            if w < 60 or h < 24:
+                self.result = (self.x, self.y, self.sw, self.sh)  # prea mic -> tot
             else:
                 self.result = (
-                    self.x + min(x1, x2),
-                    self.y + min(y1, y2),
-                    abs(x2 - x1),
-                    abs(y2 - y1),
+                    self.x + min(st["x0"], ex),
+                    self.y + min(st["y0"], ey),
+                    w, h,
                 )
             sel.destroy()
 
@@ -395,11 +412,13 @@ class RegionSelector:
 
         canvas.bind("<ButtonPress-1>", on_press)
         canvas.bind("<B1-Motion>", on_drag)
-        canvas.bind("<ButtonRelease-1>", on_release)
-        sel.bind("<Return>", confirm)
-        sel.bind("<Escape>", cancel)
+        canvas.bind("<ButtonRelease-1>", finish)
         sel.bind("<Button-3>", cancel)
+        sel.bind("<Return>", confirm)
+        sel.bind("<KP_Enter>", confirm)
+        sel.bind("<Escape>", cancel)
+        sel.bind("<F7>", cancel)
+        sel.after(50, lambda: (sel.lift(), sel.focus_force()))
         sel.grab_set()
-        sel.focus_force()
         self.root.wait_window(sel)
         return self.result
