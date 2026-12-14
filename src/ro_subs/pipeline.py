@@ -189,6 +189,80 @@ def build_screen_groups(
     return out[:max_blocks]
 
 
+# finalurile de propozitie: daca randul se termina asa, textul e complet
+_SENTENCE_END = ".!?…:;\"”»)\u2026"
+
+
+def looks_complete(text: str) -> bool:
+    """Textul pare terminat? (nu mai apare litera cu litera)"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    return t[-1] in _SENTENCE_END
+
+
+def _same_slot(a: tuple, b: tuple) -> bool:
+    """Sunt doua dreptunghiuri acelasi 'rand de text'? (textul creste in timp)"""
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    h = max(12, min(ay2 - ay1, by2 - by1))
+    if abs(ay1 - by1) > h:
+        return False
+    ov = min(ax2, bx2) - max(ax1, bx1)
+    if ov > 0.25 * max(1, min(ax2 - ax1, bx2 - bx1)):
+        return True
+    return abs((ax1 + ax2) // 2 - (bx1 + bx2) // 2) < 260
+
+
+class LineStabilizer:
+    """Nu lasa traducerea sa apara pana cand randul original nu e COMPLET.
+
+    Jocul scrie dialogul litera cu litera. Daca traducem la primele litere,
+    cutia romaneasca se umple treptat si se retraduce de zeci de ori (palpaie).
+    Asa ca:
+      - randul e gata imediat daca se termina cu punct/semn de punctuatie;
+      - altfel asteptam `settle` secunde de nemiscare (meniuri, etichete).
+    """
+
+    def __init__(self, settle: float = 2.5):
+        self.settle = settle
+        self._entries: list[dict] = []
+
+    def filter(self, groups, now: float | None = None):
+        """Intoarce (grupe gata de tradus, cate randuri sunt pe ecran)."""
+        now = time.time() if now is None else now
+        if self.settle <= 0:
+            return list(groups), len(groups)
+        ready, used = [], set()
+        entries: list[dict] = []
+        for grp in groups:
+            hit = None
+            for i, e in enumerate(self._entries):
+                if i in used:
+                    continue
+                if _same_slot(e["rect"], grp.bbox):
+                    hit = i
+                    break
+            if hit is None:
+                e = {"rect": grp.bbox, "text": grp.text, "since": now}
+            else:
+                used.add(hit)
+                e = self._entries[hit]
+                if e["text"] != grp.text:
+                    e["text"] = grp.text
+                    e["since"] = now
+                e["rect"] = grp.bbox
+            entries.append(e)
+            if looks_complete(grp.text) or (now - e["since"]) >= self.settle:
+                ready.append(grp)
+        self._entries = entries
+        return ready, len(entries)
+
+    def pending_rects(self) -> list[tuple]:
+        """Randurile care inca se scriu (nu au traducere inca)."""
+        return [e["rect"] for e in self._entries if not looks_complete(e["text"])]
+
+
 class AsyncTranslator:
     """Traduce in fundal; UI-ul nu se blocheaza niciodata."""
 

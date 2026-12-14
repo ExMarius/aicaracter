@@ -107,3 +107,36 @@ def test_scale_never_shrinks_coordinates():
     # un bbox la 60% din cadru trebuie sa ajunga la ~60% din ecran (nu la 40%)
     x1 = 0.6 * fw
     assert abs(x1 * sx - 0.6 * region_w) < 3
+
+
+def test_typewriter_waits_for_complete_line():
+    """Jocul scrie litera cu litera: nu traducem randul pana nu e gata."""
+    from ro_subs.pipeline import LineStabilizer, looks_complete
+
+    class G:
+        def __init__(self, text, bbox):
+            self.text, self.bbox = text, bbox
+
+    rect = (300, 800, 900, 830)
+    steps = ["...Her", "...Her Majesty is", "...Her Majesty is of the belief that memo"]
+    st = LineStabilizer(settle=2.5)
+    for i, t in enumerate(steps):
+        ready, seen = st.filter([G(t, rect)], now=i * 0.6)
+        assert seen == 1 and ready == [], t  # nimic tradus cat timp se scrie
+    done = "...Her Majesty is of the belief that memory cannot be trusted."
+    assert looks_complete(done)
+    ready, _ = st.filter([G(done, rect)], now=2.4)
+    assert [g.text for g in ready] == [done]  # apare dintr-o data, complet
+
+
+def test_static_label_translates_after_settle():
+    """Etichetele/meniurile fara punctuatie apar dupa 2.5s (nu niciodata)."""
+    from ro_subs.pipeline import LineStabilizer
+
+    class G:
+        def __init__(self, text, bbox):
+            self.text, self.bbox = text, bbox
+
+    st = LineStabilizer(settle=2.5)
+    assert st.filter([G("Auto", (100, 900, 140, 920))], now=0)[0] == []
+    assert st.filter([G("Auto", (100, 900, 140, 920))], now=2.6)[0]

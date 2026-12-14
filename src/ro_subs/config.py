@@ -35,6 +35,7 @@ class Config:
     interval: float = 0.6          # secunde intre capturi
     process_scale: float = 0.67    # redimensionare inainte de OCR (viteza)
     show_original: bool = False    # textul englez sub traducere (implicit: doar romana)
+    settle_seconds: float = 2.5    # cat asteptam randul sa se termine (jocul scrie litera cu litera)
     auto_hide: bool = True         # ascunde overlay-ul cand nu e text
     panel_mode: str = "overlay"    # "overlay" (cutii peste text) sau "in-place" (peste randul englez)
     panel_bg: str = "#0b0b10"      # culoarea cutiilor de traducere

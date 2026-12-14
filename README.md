@@ -51,6 +51,10 @@ detectează.
 ### Setări utile (fereastra RoSubs)
 
 - **Urmează jocul automat** — dacă pornești Genshin după aplicație, o alege singură.
+- **Traduc doar când rândul e complet** (implicit pornit) — jocul scrie dialogul
+  literă cu literă; dacă traducem din prima, româna se „umple” treptat și pâlpâie.
+  Cu bifa pornită, traducerea apare **dintr-o dată, întreagă**, după ce rândul s-a terminat.
+  (Etichetele fixe, fără punct la sfârșit, apar după 2,5 secunde.)
 - **Arată și textul original** — bifează dacă vrei engleza sub traducere (implicit: doar română, mai lizibil).
 - **Tot ecranul** — revii de la o zonă la monitorul întreg.
 - **panel_mode**: `"overlay"` (implicit — cutii peste textul tradus) sau `"in-place"`
@@ -66,6 +70,9 @@ detectează.
 - Pentru conversații, alege cu **F7** doar banda de dialog: OCR-ul e mai rapid și
   traducerea mai curată. Pentru meniuri/inventar, alege tot monitorul.
 - Numerele de pe ecran, UID-ul și iconițele sunt ignorate automat.
+- **Textul care se scrie literă cu literă**: jocul nu are setare de „text instant”.
+  Poți sări peste animație apăsând **spațiu / click / F** (prima apăsare afișează tot
+  rândul, a doua trece la următorul). Ca să nu te grăbească, ține **Auto** oprit.
 - Numele proprii (Anastasya, Snezhnaya, Gnosis, Statuia celor Șapte…) nu sunt
   „stricate” de traducere — sunt protejate cu un dicționar în `src/ro_subs/glossary.py`.
 

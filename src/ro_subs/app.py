@@ -26,7 +26,7 @@ from tkinter import ttk
 from .capture import Region, ScreenCapturer
 from .config import Config
 from .overlay import Overlay, RegionSelector, enable_dpi_awareness
-from .pipeline import AsyncTranslator, Pipeline, build_screen_groups
+from .pipeline import AsyncTranslator, LineStabilizer, Pipeline, build_screen_groups
 from .translator import Translator
 from .types import Block
 from .win_util import (
@@ -176,6 +176,7 @@ class RoSubsApp:
             max_groups=cfg.max_groups,
             max_new_per_frame=cfg.max_new_translations,
         )
+        self.stabilizer = LineStabilizer(settle=float(self.cfg.settle_seconds))
         self.async_tr = AsyncTranslator(self.pipeline, self._on_blocks)
 
         self.capturer: ScreenCapturer | None = None
@@ -266,6 +267,13 @@ class RoSubsApp:
         ttk.Button(row4, text="Test traducere", command=self.show_test).pack(side="left", padx=4)
         ttk.Button(row4, text="Preview 5s", command=self.show_preview).pack(side="left", padx=4)
         ttk.Button(row4, text="Diagnostic", command=self.show_diagnostic).pack(side="left", padx=4)
+
+        self.var_settle = tk.BooleanVar(value=self.cfg.settle_seconds > 0)
+        ttk.Checkbutton(
+            self.root,
+            text="Traduc doar când rândul e complet (nu literă cu literă)",
+            variable=self.var_settle, command=self._toggle_settle,
+        ).pack()
 
         self.var_orig = tk.BooleanVar(value=self.cfg.show_original)
         ttk.Checkbutton(
@@ -577,6 +585,15 @@ class RoSubsApp:
         except tk.TclError:
             pass
 
+    def _toggle_settle(self) -> None:
+        self.cfg.settle_seconds = 2.5 if self.var_settle.get() else 0.0
+        self.stabilizer.settle = self.cfg.settle_seconds
+        self.cfg.save()
+        self.toast_msg(
+            "Aștept rândul complet înainte de traducere." if self.var_settle.get()
+            else "Traduc imediat ce apare text (poate pâlpâi).", 8,
+        )
+
     def _toggle_original(self) -> None:
         self.cfg.show_original = bool(self.var_orig.get())
         self.pipeline.show_original = self.cfg.show_original
@@ -783,11 +800,20 @@ class RoSubsApp:
             try:
                 lines = self.pipeline.read(frame)
                 self._last_frame_size = self._frame_size_for_ocr or (frame.shape[1], frame.shape[0])
-                groups = build_screen_groups(lines, frame.shape[0])
+                groups_all = build_screen_groups(lines, frame.shape[0])
                 # bbox e in coordonatele cadrului redimensionat -> il trecem
                 # in coordonate de ecran, ca overlay-ul sa deseneze exact peste text
-                self._to_screen_coords(groups)
-                groups = self._drop_own_window(groups)
+                self._to_screen_coords(groups_all)
+                groups_all = self._drop_own_window(groups_all)
+                # jocul scrie litera cu litera: nu traducem randul pana nu e gata
+                groups, pe_ecran = self.stabilizer.filter(groups_all)
+                if pe_ecran and not groups:
+                    # textul inca se scrie; pastram traducerea anterioara pe ecran
+                    self.status_var_async("Se scrie textul… (astept randul complet)")
+                    self._no_text_rounds = 0
+                    self._last_blocks_ts = time.time()  # tinem traducerea veche pe ecran
+                    time.sleep(0.12)
+                    continue
                 # daca nu a mai ramas nimic (dialogul a disparut), marcam asta
                 self._no_text_rounds = 0 if groups else self._no_text_rounds + 1
                 self.async_tr.submit(groups, signature=(frame.shape[1], frame.shape[0], self.source.kind))
