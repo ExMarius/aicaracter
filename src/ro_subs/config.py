@@ -36,11 +36,13 @@ class Config:
     process_scale: float = 0.67    # redimensionare inainte de OCR (viteza)
     show_original: bool = False    # textul englez sub traducere (implicit: doar romana)
     auto_hide: bool = True         # ascunde overlay-ul cand nu e text
-    transparent_panel: bool = False  # True = panou translucid; False = panou opac (lizibil)
-    panel_bg: str = "#0d0d12"
+    panel_mode: str = "overlay"    # "overlay" (cutii peste text) sau "in-place" (peste randul englez)
+    panel_bg: str = "#0b0b10"      # culoarea cutiilor de traducere
+    panel_opacity: float = 0.78    # 0.0 transparent .. 1.0 opac
+    mirror_fix: bool = True        # corecteaza capturile oglindite (DXGI flip)
     overlay_width_ratio: float = 0.74
     overlay_bottom_margin: int = 90
-    font_size: int = 21
+    font_size: int = 18
     # traducere
     source_lang: str = "en"
     target_lang: str = "ro"

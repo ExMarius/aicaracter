@@ -24,7 +24,12 @@ def group_lines(lines: list[OcrLine], max_gap_ratio: float = 1.15) -> list[list[
         same_size = 0.55 <= (line.height / max(1, last.height)) <= 1.8
         x_overlap = min(line.x2, last.x2) - max(line.x1, last.x1)
         aligned = x_overlap > 0 or abs(line.x1 - last.x1) < max(40, last.height * 2.5)
-        if gap <= max_gap_ratio * last.height and same_size and aligned and not looks_like_sentence_end(last.text):
+        close = gap <= max_gap_ratio * last.height
+        # acelasi paragraf: randurile sunt lipite SAU continue propozitia
+        same_paragraph = close and same_size and aligned and (
+            x_overlap > 0 or not looks_like_sentence_end(last.text)
+        )
+        if same_paragraph and not looks_like_sentence_end(last.text):
             group.append(line)
         else:
             groups.append([line])

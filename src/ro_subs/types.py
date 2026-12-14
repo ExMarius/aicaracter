@@ -14,3 +14,5 @@ class Block:
     translation: str = ""
     choice: bool = False
     y: int = 0
+    # dreptunghiul textului original, in coordonate de ECRAN (pixeli fizici)
+    rect: tuple[int, int, int, int] | None = None

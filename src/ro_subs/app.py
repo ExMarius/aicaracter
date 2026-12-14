@@ -36,6 +36,7 @@ from .win_util import (
     find_window,
     foreground_hwnd,
     is_foreground,
+    is_window_mirrored,
     list_windows,
     monitor_rects,
     window_rect,
@@ -136,23 +137,24 @@ class RoSubsApp:
         self._want_visible = False
         self._manual_override = False
         self._region_mask: tuple[int, int, int, int] | None = None
+        self._last_frame_size: tuple[int, int] = (0, 0)
+        self.mirrored = False
 
         self.source = source or pick_default_source(cfg)
         self.region = self.source.region
 
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        dx, dy, dw, dh = self._desktop_size()
         self.overlay = Overlay(
             root,
-            sw,
-            sh,
-            width_ratio=cfg.overlay_width_ratio,
-            bottom_margin=cfg.overlay_bottom_margin,
-            transparent=cfg.transparent_panel,
-            background=cfg.panel_bg,
+            dx,
+            dy,
+            dw,
+            dh,
+            mode=cfg.panel_mode,
+            bg=cfg.panel_bg,
+            alpha=cfg.panel_opacity,
         )
-        self.overlay.f_ro.configure(size=cfg.font_size)
-        self.overlay.f_speaker.configure(size=max(12, cfg.font_size - 5))
-        self.overlay.f_orig.configure(size=max(10, cfg.font_size - 8))
+        self.overlay.set_font_size(cfg.font_size)
 
         self.translator = Translator(
             source=cfg.source_lang,
@@ -177,6 +179,18 @@ class RoSubsApp:
         threading.Thread(target=self._process_loop, daemon=True, name="ocr").start()
         self.root.after(100, self._tick)
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
+
+    def _desktop_size(self) -> tuple[int, int, int, int]:
+        """Tot desktopul virtual: (x, y, latime, inaltime)."""
+        mons = monitor_rects()
+        if mons:
+            x0 = min(m[0] for m in mons)
+            y0 = min(m[1] for m in mons)
+            x1 = max(m[0] + m[2] for m in mons)
+            y1 = max(m[1] + m[3] for m in mons)
+            return x0, y0, x1 - x0, y1 - y0
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        return 0, 0, sw, sh
 
     # ------------------------------------------------------------------ UI
     def _build_panel(self) -> None:
@@ -237,6 +251,11 @@ class RoSubsApp:
         self.btn_toggle.pack(side="left", padx=4)
         ttk.Button(row3, text="Arata/ascunde (F6)", command=self.toggle_overlay).pack(side="left", padx=4)
         ttk.Button(row3, text="Ieșire", command=self.quit).pack(side="left", padx=4)
+
+        row4 = tk.Frame(self.root, bg="#12151c")
+        row4.pack(pady=(0, 6))
+        ttk.Button(row4, text="Test traducere", command=self.show_test).pack(side="left", padx=4)
+        ttk.Button(row4, text="Preview 5s", command=self.show_preview).pack(side="left", padx=4)
 
         self.var_orig = tk.BooleanVar(value=self.cfg.show_original)
         ttk.Checkbutton(
@@ -428,6 +447,63 @@ class RoSubsApp:
         self._manual_override = not self._manual_override
         self.overlay.show(self._manual_override)
 
+    def _demo_blocks(self) -> list[Block]:
+        """Un text de test, asezat in mijlocul monitorului ales."""
+        region = self._current_region()
+        if region is None:
+            dx, dy, dw, dh = self._desktop_size()
+            region = Region(dx, dy, dw, dh)
+        w = int(min(region.width * 0.7, 1200))
+        x = region.x + (region.width - w) // 2
+        y = region.y + int(region.height * 0.42)
+        return [
+            Block(
+                speaker="RoSubs · test",
+                original="When Irmsinul was burned... the Pyro Gnosis was reduced to ashes along with it.",
+                translation="Când a fost ars Irmsinul... Gnosisul Pyro a fost redus la cenușă odată cu el.",
+                rect=(x, y, x + w, y + 60),
+            )
+        ]
+
+    def show_test(self) -> None:
+        """Afiseaza imediat o traducere de test - verificare ca overlay-ul se vede."""
+        self.overlay.show(True)
+        self.overlay.update_blocks(self._demo_blocks(), show_original=True, mirror=False)
+        self.status_var.set("Test: ar trebui sa vezi textul de test pe ecran.")
+        self.root.after(12000, lambda: self.overlay.update_blocks([], False, False))
+
+    def show_preview(self) -> None:
+        """Deseneaza traducerile lui Ultimelor 5 secunde, ca sa vezi ca merg."""
+        region = self._current_region()
+        if region is None:
+            self.status_var.set("Alege intai un monitor sau o aplicatie.")
+            return
+        cap = self._ensure_capturer()
+        if cap is None:
+            return
+        try:
+            import cv2
+
+            frame = cap.grab(region)
+            if self.cfg.process_scale != 1.0:
+                frame = cv2.resize(frame, None, fx=self.cfg.process_scale, fy=self.cfg.process_scale,
+                                   interpolation=cv2.INTER_AREA)
+            lines = self.pipeline.read(frame)
+            groups = build_screen_groups(lines, frame.shape[0])
+            self._last_frame_size = (frame.shape[1], frame.shape[0])
+            self._to_screen_coords(groups)
+            blocks = self.pipeline.blocks_for(groups)
+            if not blocks:
+                self.status_var.set("Nu am gasit text de tradus pe ecran.")
+                return
+            self.overlay.show(True)
+            self.overlay.update_blocks(blocks, show_original=self.cfg.show_original, mirror=self.mirrored)
+            self.status_var.set(f"Preview: {len(blocks)} texte traduse.")
+            self.root.after(10000, lambda: self.overlay.update_blocks([], False, False))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("preview esuat")
+            self.status_var.set(f"Preview esuat: {exc}")
+
     def _toggle_original(self) -> None:
         self.cfg.show_original = bool(self.var_orig.get())
         self.pipeline.show_original = self.cfg.show_original
@@ -438,19 +514,22 @@ class RoSubsApp:
 
     def _apply_blocks(self, blocks: list[Block]) -> None:
         self._last_blocks = blocks
-        self.overlay.update_blocks(blocks, show_original=self.cfg.show_original)
+        self.overlay.update_blocks(
+            blocks, show_original=self.cfg.show_original, mirror=self.mirrored
+        )
         if blocks:
             self._last_blocks_ts = time.time()
 
     def _game_in_front(self) -> bool:
         if not IS_WINDOWS:
             return True
-        own_titles = ("rosubs - traducere in romana", "rosubs")
-        if active_window_title().lower() in own_titles:
-            return False
+        title = active_window_title().lower()
+        if title.startswith("rosubs"):
+            return False  # fereastra noastra de control are focusul
         if self.source.kind == "window" and self.source.hwnd:
             return is_foreground(self.source.hwnd)
-        return True
+        # monitor: afisam atata timp cat nu e un dialog de sistem/desktop
+        return bool(title) and title not in ("program manager", "start", "shell_traywnd")
 
     def _auto_follow_game(self) -> None:
         """Daca sursa e un monitor si apare fereastra jocului, o urmarim."""
@@ -469,7 +548,7 @@ class RoSubsApp:
             return
         self._poll_hotkeys()
         self._auto_follow_game()
-        fresh = bool(self._last_blocks) and (time.time() - self._last_blocks_ts) < 4.0
+        fresh = bool(self._last_blocks) and (time.time() - self._last_blocks_ts) < 6.0
         self._want_visible = fresh and not self.paused and self._game_in_front()
         if self._want_visible != self.overlay.visible and not self._manual_override:
             self.overlay.show(self._want_visible)
@@ -512,6 +591,12 @@ class RoSubsApp:
                         frame, None, fx=self.cfg.process_scale, fy=self.cfg.process_scale,
                         interpolation=cv2.INTER_AREA,
                     )
+                self.mirrored = (
+                    self.cfg.mirror_fix
+                    and self.source.kind == "window"
+                    and is_window_mirrored(self.source.hwnd)
+                )
+                self._last_frame_size = (frame.shape[1], frame.shape[0])
                 with self._frame_lock:
                     self._latest_frame = frame
                     self._latest_frame_ts = time.time()
@@ -538,11 +623,15 @@ class RoSubsApp:
             try:
                 lines = self.pipeline.read(frame)
                 groups = build_screen_groups(lines, frame.shape[0])
-                self.async_tr.submit(groups)
+                # bbox e in coordonatele cadrului redimensionat -> il trecem
+                # in coordonate de ecran, ca overlay-ul sa deseneze exact peste text
+                self._to_screen_coords(groups)
+                self.async_tr.submit(groups, signature=(frame.shape[1], frame.shape[0], self.source.kind))
                 if groups:
                     self._idle_rounds = 0
-                    preview = groups[0].text[:40]
-                    self.status_var_async(f"{len(groups)} texte pe ecran · ex: {preview}")
+                    preview = groups[0].text[:36]
+                    self.status_var_async(f"{len(groups)} texte · {preview}…")
+                    log.info("OCR: %d texte, primul: %r", len(groups), preview)
                 else:
                     self._idle_rounds += 1
                     self.status_var_async("Fara text pe ecran")
@@ -553,6 +642,29 @@ class RoSubsApp:
             spent = time.time() - t0
             idle_extra = 0.0 if self._idle_rounds < 2 else min(1.2, 0.2 * self._idle_rounds)
             time.sleep(max(0.0, self._base_interval - spent + idle_extra))
+
+    def _to_screen_coords(self, groups) -> None:
+        """Scalframele OCR -> pixeli de ecran (si corectie daca e oglindit)."""
+        region = self._current_region()
+        if region is None or not groups:
+            return
+        ref_w, ref_h = self._last_frame_size
+        if ref_w <= 0 or ref_h <= 0:
+            return
+        sx = region.width / ref_w
+        sy = region.height / ref_h
+        for grp in groups:
+            x1, y1, x2, y2 = grp.bbox
+            # in captura oglindita, axa X e inversata fata de ecran
+            if self.mirrored:
+                x1, x2 = ref_w - x2, ref_w - x1
+            y1, y2 = min(y1, y2), max(y1, y2)
+            grp.bbox = (
+                int(region.x + x1 * sx),
+                int(region.y + y1 * sy),
+                int(region.x + x2 * sx),
+                int(region.y + y2 * sy),
+            )
 
     def status_var_async(self, text: str) -> None:
         self.root.after(0, self.status_var.set, text)

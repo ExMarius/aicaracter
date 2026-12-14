@@ -56,6 +56,33 @@ def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     return pt.x, pt.y, rect.right - rect.left, rect.bottom - rect.top
 
 
+def client_to_screen(hwnd: int, x: int = 0, y: int = 0) -> tuple[int, int] | None:
+    if not IS_WINDOWS or not hwnd:
+        return None
+    pt = wintypes.POINT(x, y)
+    if not USER32.ClientToScreen(hwnd, ctypes.byref(pt)):
+        return None
+    return pt.x, pt.y
+
+
+def is_window_mirrored(hwnd: int) -> bool:
+    """Unele jocuri (DXGI flip model) au clientul oglindit pe orizontala.
+
+    ClientToScreen(0,0) e la DREAPTA fata de ClientToScreen(width,0): atunci
+    captura iese oglindita si textul trebuie inversat la afisare.
+    """
+    if not IS_WINDOWS or not hwnd:
+        return False
+    rect = window_rect(hwnd)
+    if not rect:
+        return False
+    left = client_to_screen(hwnd, 0, 0)
+    right = client_to_screen(hwnd, rect[2], 0)
+    if not left or not right:
+        return False
+    return right[0] <= left[0]
+
+
 def is_foreground(hwnd: int) -> bool:
     if not IS_WINDOWS:
         return False

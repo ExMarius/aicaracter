@@ -140,6 +140,7 @@ class Pipeline:
                     translation=tr,
                     choice=grp.choice,
                     y=grp.bbox[1],
+                    rect=grp.bbox,
                 )
             )
         return blocks
@@ -196,10 +197,12 @@ class AsyncTranslator:
         self._stop = False
         self._last_key: tuple = ()
         self._last_blocks: list[Block] = []
+        self.signature: tuple = ()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="translator")
         self._thread.start()
 
-    def submit(self, groups: list[TextGroup]) -> None:
+    def submit(self, groups: list[TextGroup], signature: tuple = ()) -> None:
+        self.signature = signature
         key = tuple((g.text, g.speaker) for g in groups)
         if key == self._last_key:
             return

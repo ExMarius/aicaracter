@@ -1,7 +1,8 @@
 # RoSubs — traducere live EN ➜ RO (Genshin Impact și orice alt joc pe PC)
 
-Citește tot ce apare pe ecran, traduce în română și afișează un panou peste joc.
-Jocul rămâne nemodificat — aplicația doar „privește” ecranul.
+Citește tot ce apare pe ecran și **scrie traducerea în română peste textul englez**,
+în același loc — ca și cum jocul ar fi tradus. Jocul rămâne nemodificat:
+aplicația doar „privește” ecranul.
 
 ![previzualizare](docs/overlay_preview.png)
 
@@ -34,12 +35,24 @@ după rularea `RoSubs.exe --selftest`, `selftest-report.txt` — spune exact ce
 componentă lipsește. Rulează `RoSubs.exe --list` și vezi ce monitoare/aplicații
 detectează.
 
+### Dacă nu vezi traducerea
+
+1. Apasă **«Test traducere»** în fereastra RoSubs — ar trebui să apară o cutie cu text
+   pe monitorul ales. Dacă apare, overlay-ul funcționează.
+2. Apasă **«Preview 5s»** — face o captură acum, traduce ce găsește și afișează 10 secunde.
+   Așa vezi imediat dacă OCR-ul prinde textul jocului.
+3. Verifică jocul: **Fereastră completă (borderless)**, nu Fullscreen.
+4. Dacă textul apare oglindit, lasă bifa `mirror_fix` activă în config (implicit) —
+   corectează capturile „DXGI flip” pe care le dau unele jocuri.
+
 ### Setări utile (fereastra RoSubs)
 
 - **Urmează jocul automat** — dacă pornești Genshin după aplicație, o alege singură.
 - **Arată și textul original** — bifează dacă vrei engleza sub traducere (implicit: doar română, mai lizibil).
 - **Tot ecranul** — revii de la o zonă la monitorul întreg.
-- Setările se salvează în `%APPDATA%\RoSubsGenshin\config.json` (font, interval, opacitate).
+- **panel_mode**: `"overlay"` (implicit — cutii peste textul tradus) sau `"in-place"`
+  (acoperă rândul englez). **font_size**, **panel_bg**, **panel_opacity** —
+  în `%APPDATA%\RoSubsGenshin\config.json`.
   Textul deja tradus e ținut în `subs_cache.sqlite` → a doua oară apare instant.
 
 ## Sfaturi pentru Genshin
