@@ -44,6 +44,7 @@ class Config:
     # hotkeys (virtual key codes Windows)
     toggle_key: int = 0x77         # F8
     region_key: int = 0x76         # F7
+    show_key: int = 0x75           # F6
     quit_key: int = 0x1B           # Esc (cu Ctrl)
     start_paused: bool = False
     # fereastra jocului; daca e gasita, captura o urmareste automat

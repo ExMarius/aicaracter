@@ -119,8 +119,39 @@ class Overlay:
         self.top.update_idletasks()
         if click_through:
             _make_click_through(self.top)
+            self._watch_foreground()
 
         self._last_key: tuple = ()
+
+    # ------------------------------------------------- prioritatea ferestrei
+    def _watch_foreground(self) -> None:
+        """Topmost doar peste fereastra activa; altfel panoul ar sari si peste
+        browser sau Explorer. Verificam la fiecare 700 ms ce e in fata."""
+        if not IS_WINDOWS:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            fg = user32.GetForegroundWindow()
+            own = user32.GetParent(self.top.winfo_id()) or self.top.winfo_id()
+            active = int(fg) == int(own) or fg == 0
+            if active:
+                fg_title = ""
+            else:
+                length = user32.GetWindowTextLengthW(fg)
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(fg, buf, length + 1)
+                fg_title = buf.value.lower()
+            is_desktop = fg_title in ("", "program manager", "start")
+            try:
+                self.top.attributes("-topmost", not is_desktop)
+            except tk.TclError:
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.root.after(700, self._watch_foreground)
+        except tk.TclError:
+            pass
 
     @staticmethod
     def _pick_font() -> str:

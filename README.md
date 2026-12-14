@@ -33,6 +33,7 @@ Prima rulare durează puțin mai mult (se încarcă modelul OCR, ~30 MB, inclus 
 |---|---|
 | Panou de subtitrări | apare automat jos, când există dialog |
 | Să alegi zona dialogului (recomandat prima dată) | **F7**, apoi tragi dreptunghi peste caseta de text; **Enter** = tot ecranul |
+| Panou de subtitrări manual on/off | **F6** |
 | Pauză / reluare | **F8** |
 | Ieșire | **Ctrl+Esc** sau butonul *Ieșire* |
 

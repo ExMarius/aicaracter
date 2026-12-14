@@ -21,7 +21,14 @@ from .types import Block
 from .overlay import Overlay, RegionSelector, enable_dpi_awareness
 from .pipeline import AsyncTranslator, Pipeline, build_groups
 from .translator import Translator
-from .win_util import IS_WINDOWS, Hotkeys, active_window_title, find_window, window_rect
+from .win_util import (
+    IS_WINDOWS,
+    Hotkeys,
+    active_window_title,
+    find_window,
+    is_foreground,
+    window_rect,
+)
 
 log = logging.getLogger("ro_subs")
 
@@ -40,6 +47,8 @@ class RoSubsApp:
         self._base_interval = max(0.25, cfg.interval)
         self._last_blocks: list[Block] = []
         self._last_blocks_ts = 0.0
+        self._want_visible = False
+        self._manual_override = False
 
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
 
@@ -79,7 +88,7 @@ class RoSubsApp:
         self.root.title("RoSubs - subtitrari Genshin in romana")
         self.root.geometry("420x200+40+40")
         self.root.configure(bg="#12151c")
-        self.root.attributes("-topmost", True)
+        self.root.lift()
 
         style = ttk.Style(self.root)
         try:
@@ -120,7 +129,7 @@ class RoSubsApp:
 
         tk.Label(
             self.root,
-            text="F8 = pauză/reluare   •   F7 = alege zona dialogului   •   Ctrl+Esc = ieșire",
+            text="F6 = arată/ascunde   •   F8 = pauză   •   F7 = zona dialogului   •   Ctrl+Esc = ieșire",
             bg="#12151c",
             fg="#6f7683",
             font=("Segoe UI", 8),
@@ -132,18 +141,21 @@ class RoSubsApp:
 
     def _register_hotkeys(self) -> None:
         self.hotkeys = Hotkeys()
-        self.hotkeys.register(self.cfg.toggle_key, 0, "pauza")
-        self.hotkeys.register(self.cfg.region_key, 0, "zona")
+        self.hotkeys.register(self.cfg.toggle_key, 0, "pauza")          # F8
+        self.hotkeys.register(self.cfg.region_key, 0, "zona")           # F7
+        self.hotkeys.register(self.cfg.show_key, 0, "afiseaza")         # F6
         self.hotkeys.register(self.cfg.quit_key, Hotkeys.MOD_CONTROL, "iesire")
 
     def _poll_hotkeys(self) -> None:
         for hid in self.hotkeys.poll():
-            # inregistrate in ordine: 1 = pauza, 2 = zona, 3 = iesire
+            # inregistrate in ordine: 1 = pauza, 2 = zona, 3 = arata/ascunde, 4 = iesire
             if hid == 1:
                 self.toggle_pause()
             elif hid == 2:
                 self.select_region()
             elif hid == 3:
+                self.toggle_overlay()
+            elif hid == 4:
                 self.quit()
 
     # -------------------------------------------------------------- control
@@ -152,6 +164,12 @@ class RoSubsApp:
         self.btn_toggle.configure(text="▶  Reia (F8)" if self.paused else "⏸  Pauza (F8)")
         if self.paused:
             self.overlay.update_blocks([])
+            self.overlay.show(False)
+
+    def toggle_overlay(self) -> None:
+        """F6: arata/ascunde manual subtitrarea (ignora regula „doar peste joc")."""
+        self._manual_override = not self._manual_override
+        self.overlay.show(self._manual_override)
 
     def select_region(self) -> None:
         self.region = None  # capturam tot ecranul cat timp selecteaza
@@ -169,20 +187,32 @@ class RoSubsApp:
     def _apply_blocks(self, blocks: list[Block]) -> None:
         self._last_blocks = blocks
         self.overlay.update_blocks(blocks, show_original=self.cfg.show_original)
-        if not blocks and self.cfg.auto_hide:
-            self.overlay.show(False)
-        elif blocks:
-            self.overlay.show(True)
+        if blocks:
+            self._last_blocks_ts = time.time()
+        # vizibilitatea e decisa in _tick (doar cand jocul e in fata)
+
+    def _game_in_front(self) -> bool:
+        if not IS_WINDOWS:
+            return True  # fara Windows nu avem cum sa stim
+        if active_window_title().lower() in ("rosubs - subtitrari genshin in romana", "rosubs"):
+            return False
+        if self.game_hwnd is None:
+            return True
+        return is_foreground(self.game_hwnd)
 
     def _tick(self) -> None:
         if not self.running:
             return
         self._poll_hotkeys()
-        if self._last_blocks:
-            self._last_blocks_ts = time.time()
-        elif self.overlay.visible and self.cfg.auto_hide:
-            self.overlay.show(False)  # dialogul a disparut de pe ecran
-        self.root.after(200, self._tick)
+        # subtitrarea se ascunde cand jocul nu e activ, dialogul a disparut
+        # de pe ecran sau suntem in pauza
+        fresh = bool(self._last_blocks) and (time.time() - self._last_blocks_ts) < 4.0
+        self._want_visible = fresh and not self.paused and self._game_in_front()
+        if self._want_visible != self.overlay.visible and not self._manual_override:
+            self.overlay.show(self._want_visible)
+        if self._manual_override and not self._want_visible and not self._last_blocks:
+            self._manual_override = False  # dialog nou/ disparut -> revenim la automat
+        self.root.after(250, self._tick)
 
     # ---------------------------------------------------------------- loop
     def _ensure_capturer(self) -> ScreenCapturer | None:
