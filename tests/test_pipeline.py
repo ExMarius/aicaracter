@@ -82,3 +82,75 @@ def test_ocr_reads_demo_dialog():
     joined = " ".join(line.text for line in lines)
     assert "Gnosis" in joined
     assert "Anastasya" in joined
+
+
+def test_pipeline_translates_new_groups_concurrently():
+    """Noile cereri de retea ruleaza simultan, nu una dupa alta."""
+    import threading
+
+    from ro_subs.pipeline import Pipeline, TextGroup
+    from ro_subs.translator import Translator
+
+    worker_count = 4
+    barrier = threading.Barrier(worker_count)
+
+    class ParallelTranslator(Translator):
+        def __init__(self):
+            self.active = 0
+            self.max_active = 0
+            self.lock = threading.Lock()
+
+        def _cache_get(self, key):
+            return None
+
+        def translate(self, text, source=None, target=None):
+            with self.lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            try:
+                barrier.wait(timeout=1.5)
+            finally:
+                with self.lock:
+                    self.active -= 1
+            return "RO: " + text
+
+    groups = [
+        TextGroup(
+            lines=[],
+            text=f"A complete dialogue sentence number {i}.",
+            bbox=(100, 100 + i * 50, 800, 140 + i * 50),
+        )
+        for i in range(worker_count)
+    ]
+    translator = ParallelTranslator()
+    blocks = Pipeline(
+        translator, max_groups=worker_count, max_new_per_frame=worker_count
+    ).blocks_for(groups)
+
+    assert translator.max_active == worker_count
+    assert [block.translation for block in blocks] == [
+        "RO: " + group.text for group in groups
+    ]
+
+
+def test_pipeline_restores_glossary_terms_from_cache():
+    """Raspunsurile cache-uite primesc aceeasi restaurare ca cele noi."""
+    from ro_subs.glossary import protect_terms
+    from ro_subs.pipeline import Pipeline, TextGroup
+
+    source = "The Gnosis is here."
+    _, mapping = protect_terms(source)
+    token = next(token for token, term in mapping.items() if term == "Gnosis")
+
+    class CachedTranslator:
+        def _cache_get(self, key):
+            return "The " + token + " is here."
+
+        def translate(self, text):
+            raise AssertionError("cache hit must not call the translator")
+
+    group = TextGroup(
+        lines=[], text=source, bbox=(100, 100, 800, 140)
+    )
+    block = Pipeline(CachedTranslator()).blocks_for([group])[0]
+    assert block.translation == "The Gnosis is here."

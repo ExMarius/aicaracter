@@ -407,10 +407,15 @@ class Overlay:
         else:
             # aceeasi geometrie ca in teste (placement.place_box)
             sr = getattr(b, "speaker_rect", None)
+            # dialogurile au (aproape mereu) un nume de vorbitor deasupra, pe
+            # care OCR-ul il rateaza des (galben, mic, pe fundal incarcat):
+            # rezervam spatiu pentru el, ca sa nu-l acoperim niciodata.
+            name_space = 0 if (b.badge or b.choice) else int(line_h * 2.2)
             x, y = place_box(
                 (x1 + ox, y1 + oy, x2 + ox, y2 + oy),
                 box_w, box_h, self.width, self.height,
                 speaker_rect=sr,
+                name_space=name_space,
             )
             x -= ox
             y -= oy

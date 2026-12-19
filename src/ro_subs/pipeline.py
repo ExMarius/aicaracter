@@ -6,6 +6,7 @@ import logging
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -13,9 +14,9 @@ import numpy as np
 from .glossary import postprocess, protect_terms, restore_terms
 from .layout import group_bbox, group_lines, group_text
 from .ocr import OcrEngine, OcrLine
-from .types import Block
 from .textutil import cache_key, clean_line, is_noise, similarity
-from .translator import Translator, TranslateError
+from .translator import TranslateError, Translator
+from .types import Block
 
 log = logging.getLogger(__name__)
 
@@ -140,24 +141,52 @@ class Pipeline:
     def blocks_for(self, groups: list[TextGroup]) -> list[Block]:
         """Traduce grupurile; ce e deja in cache nu mai pleaca la server.
 
-        Ca sa nu blocam jocul, traducem maxim 3 texte noi pe cadru; restul
-        apar la urmatorul ciclu (sau instant, din cache).
+        Textele noi sunt trimise in paralel, astfel incat sa nu asteptam
+        raspunsurile de retea unul cate unul. Pentru stabilitate, traducem cel
+        mult `max_new_per_frame` texte noi pe ciclu; restul apar la urmatorul
+        ciclu (sau instant, din cache).
         """
-        blocks: list[Block] = []
-        translated = 0
+        # 1) ce e eticheta (nume NPC) si ce e deja in cache: instant, fara retea
+        plan: list[tuple[TextGroup, str | None]] = []  # (grup, traducere sau None=de tradus)
+        to_translate: list[TextGroup] = []
+        new_count = 0
         for grp in groups[: self.max_groups]:
             if is_label(grp.text):
-                blocks.append(self._label_block(grp))
+                plan.append((grp, grp.text))  # badge: aratam ca atare
                 continue
-            protected, _ = protect_terms(grp.text)
-            cached = self.translator._cache_get(cache_key(protected)) is not None
-            if not cached and translated >= self.max_new_per_frame:
+            protected, mapping = protect_terms(grp.text)
+            cached = self.translator._cache_get(cache_key(protected))
+            if cached is not None:
+                # cache-ul pastreaza raspunsul brut pentru textul protejat;
+                # restauram numele si aceleasi corectii ca dupa o cerere noua.
+                plan.append((grp, postprocess(restore_terms(cached, mapping))))
+                continue
+            if new_count >= self.max_new_per_frame:
                 break
-            tr = self.translate_group(grp.text)
+            new_count += 1
+            to_translate.append(grp)
+            plan.append((grp, None))
+
+        # 2) textele noi, in paralel
+        results: dict[int, str] = {}
+        if to_translate:
+            workers = min(len(to_translate), self.max_new_per_frame)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {pool.submit(self.translate_group, g.text): g for g in to_translate}
+                for fut, grp in futs.items():
+                    try:
+                        results[id(grp)] = fut.result()
+                    except Exception:  # noqa: BLE001 - un text ratat nu strica restul
+                        log.warning("traducere esuata pentru un grup", exc_info=True)
+                        results[id(grp)] = grp.text
+
+        # 3) asamblam in ordinea originala
+        blocks: list[Block] = []
+        for grp, tr in plan:
+            if tr is None:
+                tr = results.get(id(grp), grp.text)
             if not tr:
                 continue
-            if not cached:
-                translated += 1
             blocks.append(
                 Block(
                     speaker=grp.speaker,
@@ -167,6 +196,7 @@ class Pipeline:
                     y=grp.bbox[1],
                     rect=grp.bbox,
                     speaker_rect=grp.speaker_rect,
+                    badge=is_label(grp.text),
                 )
             )
         return blocks

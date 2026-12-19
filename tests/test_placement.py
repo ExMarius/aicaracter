@@ -52,3 +52,23 @@ def test_fast_mode_latency_budget():
     assert st.filter([G(t, b)])[0] == []
     time.sleep(0.45)
     assert st.filter([G(t, b)])[0], "randul oprit din scris trebuia tradus in 0.45s"
+
+
+def test_reserved_name_space_keeps_box_above_undetected_name():
+    """Numele galben pe care OCR-ul nu-l vede: cutia sta oricum deasupra lui.
+
+    Geometria din poza utilizatorului: dialogul incepe la y=179, numele
+    'Luke' ocupa y=95..130 (deasupra, cu spatiu intre el si dialog).
+    """
+    text = (161, 179, 1384, 271)
+    name = (1000, 95, 1140, 130)  # nedetectat de OCR, dar real pe ecran
+    line_h = 48
+    x, y = place_box(text, 860, 52, 1556, 351, name_space=int(line_h * 2.2))
+    assert not _overlaps((x, y, x + 860, y + 52), name), (x, y)
+    assert y + 52 <= 95, "cutia trebuie sa fie complet deasupra numelui"
+
+
+def test_name_space_does_not_push_box_offscreen():
+    text = (100, 60, 800, 110)
+    x, y = place_box(text, 700, 60, 1920, 1080, name_space=110)
+    assert y >= 0 and y + 60 <= 1080

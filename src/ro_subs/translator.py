@@ -46,21 +46,18 @@ class Translator:
         self.target = target
         self.delay = delay
         self.timeout = timeout
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
-                )
-            }
-        )
-        # proxy explicit: http://host:port (altfel folosim setarile sistemului)
-        self.session.trust_env = proxy is None
-        if proxy:
-            self.session.proxies.update({"http": proxy, "https": proxy})
+        self._proxy = proxy
+        self._headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+            )
+        }
+        # fiecare fir de lucru are sesiunea lui (Session nu e sigur pe mai multe fire)
+        self._local = threading.local()
 
         self._lock = threading.Lock()
+        self._db_lock = threading.Lock()
         self._last_call = 0.0
         self.last_error: str | None = None
         self._mem: dict[str, str] = {}
@@ -75,27 +72,42 @@ class Translator:
             )
             self._db.commit()
 
+    def _session(self) -> requests.Session:
+        """Sesiunea HTTP a firului curent (cu connection reuse)."""
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(self._headers)
+            # proxy explicit: http://host:port (altfel folosim setarile sistemului)
+            sess.trust_env = self._proxy is None
+            if self._proxy:
+                sess.proxies.update({"http": self._proxy, "https": self._proxy})
+            self._local.session = sess
+        return sess
+
     # ------------------------------------------------------------------ cache
     def _cache_get(self, key: str) -> str | None:
-        if key in self._mem:
-            return self._mem[key]
-        if self._db:
-            row = self._db.execute(
-                "SELECT dst FROM translations WHERE key=?", (key,)
-            ).fetchone()
-            if row and row[0]:
-                self._mem[key] = row[0]
-                return row[0]
+        with self._db_lock:
+            if key in self._mem:
+                return self._mem[key]
+            if self._db:
+                row = self._db.execute(
+                    "SELECT dst FROM translations WHERE key=?", (key,)
+                ).fetchone()
+                if row and row[0]:
+                    self._mem[key] = row[0]
+                    return row[0]
         return None
 
     def _cache_put(self, key: str, src: str, dst: str) -> None:
-        self._mem[key] = dst
-        if self._db:
-            self._db.execute(
-                "INSERT OR REPLACE INTO translations (key, src, dst, ts) VALUES (?,?,?,?)",
-                (key, src, dst, time.time()),
-            )
-            self._db.commit()
+        with self._db_lock:
+            self._mem[key] = dst
+            if self._db:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO translations (key, src, dst, ts) VALUES (?,?,?,?)",
+                    (key, src, dst, time.time()),
+                )
+                self._db.commit()
 
     # ------------------------------------------------------------------- api
     def translate(self, text: str, use_cache: bool = True) -> str:
@@ -126,7 +138,7 @@ class Translator:
         for attempt in range(4):
             host = GOOGLE_HOSTS[attempt % len(GOOGLE_HOSTS)]
             try:
-                r = self.session.get(
+                r = self._session().get(
                     f"https://{host}{GOOGLE_PATH}", params=params, timeout=self.timeout
                 )
                 if r.status_code in (403, 429):
@@ -162,9 +174,10 @@ class Translator:
             return False, str(exc)
 
     def close(self) -> None:
-        if self._db:
-            self._db.close()
-            self._db = None
+        with self._db_lock:
+            if self._db:
+                self._db.close()
+                self._db = None
 
     def __enter__(self) -> "Translator":
         return self
