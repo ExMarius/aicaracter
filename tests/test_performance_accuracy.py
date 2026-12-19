@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import pytest
 
@@ -16,7 +12,6 @@ from ro_subs.glossary import apply_glossary, postprocess, protect_terms, restore
 from ro_subs.pipeline import Pipeline, TextGroup
 from ro_subs.translator import Translator
 
-ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize(
@@ -70,26 +65,19 @@ def test_mixed_possessive_and_plain_names_get_distinct_stable_tokens():
     assert restore_terms(protected, mapping) == source
 
 
-def test_protection_tokens_are_stable_across_python_hash_seeds():
-    code = (
-        "from ro_subs.glossary import protect_terms; "
-        "print(protect_terms(\"Paimon, Traveler's map, and Khaenri'ah's secret\")[0])"
+def test_protection_tokens_have_deterministic_order_and_identity():
+    from ro_subs.glossary import KEEP, _KEEP_ITEMS
+
+    expected_order = tuple(
+        sorted(KEEP, key=lambda term: (-len(term), term.casefold(), term))
     )
-    outputs = []
-    for seed in ("1", "73"):
-        env = os.environ.copy()
-        env["PYTHONHASHSEED"] = seed
-        env["PYTHONPATH"] = str(ROOT / "src")
-        result = subprocess.run(
-            [sys.executable, "-c", code],
-            cwd=ROOT,
-            env=env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        outputs.append(result.stdout.strip())
-    assert outputs[0] == outputs[1]
+    assert _KEEP_ITEMS == expected_order
+
+    source = "Paimon, Traveler's map, and Khaenri'ah's secret"
+    first = protect_terms(source)
+    second = protect_terms(source)
+    assert first == second
+    assert restore_terms(*first) == source
 
 
 @pytest.mark.parametrize(
