@@ -85,9 +85,10 @@ python -m ro_subs.app --quick                     # pornire fără fereastra de 
 python -m pytest tests -q                         # teste
 ```
 
-Corpusul de regresie verifică texte complexe cu ghilimele, apostrofuri posesive,
-elipse, liniuțe, mai multe propoziții, ore/date, numere, monede și procente;
-folosește răspunsuri simulate, deci testele nu depind de internet.
+Corpusul de regresie include 100 de contexte punctuate pentru nume proprii,
+plus verificări pentru expresii Genshin, ghilimele, apostrofuri posesive,
+elipse, liniuțe, mai multe propoziții, ore/date, numere, monede și procente.
+Folosește răspunsuri simulate, deci testele nu depind de internet.
 
 Probă fără joc, pe o captură de ecran (scrie JSON + imaginea cu traducerea):
 

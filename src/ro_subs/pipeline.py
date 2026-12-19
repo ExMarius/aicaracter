@@ -122,16 +122,21 @@ class Pipeline:
         return self.ocr.read(frame_bgr)
 
     # -------------------------------------------------------------- traducere
-    def translate_group(self, text: str) -> str:
-        protected, mapping = protect_terms(text)
+    def _translate_prepared(
+        self, original: str, protected: str, mapping: dict[str, str]
+    ) -> str:
+        """Traduce text deja protejat, fără a scana din nou dicționarul mare."""
         try:
             out = self.translator.translate(protected)
         except TranslateError as exc:
-            log.warning("traducere esuata: %s", exc)
-            # aratam originalul in cutie, ca utilizatorul sa stie ca OCR-ul merge
-            return text
-        out = restore_terms(out, mapping)
-        return postprocess(out)
+            log.warning("traducere eșuată: %s", exc)
+            # Arătăm originalul în cutie, ca utilizatorul să știe că OCR-ul merge.
+            return original
+        return postprocess(restore_terms(out, mapping))
+
+    def translate_group(self, text: str) -> str:
+        protected, mapping = protect_terms(text)
+        return self._translate_prepared(text, protected, mapping)
 
     def _label_block(self, grp: TextGroup) -> Block:
         """Eticheta scurta (nume NPC, buton de UI): o aratam ca atare.
@@ -162,40 +167,45 @@ class Pipeline:
         # 1) Etichetele si cache hit-urile sunt instant. Deduplicam si textul
         # nou din acelasi cadru: doua copii identice fac o singura cerere.
         plan: list[tuple[TextGroup, str | None, str | None]] = []
-        to_translate: dict[str, TextGroup] = {}
+        to_translate: dict[str, tuple[TextGroup, str, dict[str, str]]] = {}
+        key_for = getattr(self.translator, "cache_key_for", None)
         new_count = 0
         for grp in groups[: self.max_groups]:
             if is_label(grp.text):
-                plan.append((grp, grp.text, None))  # badge, fara cerere
+                plan.append((grp, grp.text, None))  # badge, fără cerere
                 continue
             protected, mapping = protect_terms(grp.text)
-            key = cache_key(protected)
+            key = key_for(protected) if callable(key_for) else cache_key(protected)
             cached = self.translator._cache_get(key)
             if cached is not None:
-                # cache-ul pastreaza raspunsul brut pentru textul protejat;
-                # restauram numele si aceleasi corectii ca dupa o cerere noua.
+                # Cache-ul păstrează răspunsul brut pentru textul protejat;
+                # restaurăm numele și aceleași corecții ca după o cerere nouă.
                 plan.append((grp, postprocess(restore_terms(cached, mapping)), None))
                 continue
             if key not in to_translate:
                 if new_count >= self.max_new_per_frame:
-                    break
-                to_translate[key] = grp
+                    # Sărim doar peste grupul nou în plus; etichetele/cache-hit-urile
+                    # care vin după el sunt totuși afișate în cadrul acesta.
+                    continue
+                to_translate[key] = (grp, protected, mapping)
                 new_count += 1
             plan.append((grp, None, key))
 
-        # 2) textele noi, in paralel (o singura cerere pentru fiecare text unic)
+        # 2) textele noi, în paralel, cu tokenii deja calculați o singură dată.
         results: dict[str, str] = {}
         if to_translate:
             futs = {
-                self._executor.submit(self.translate_group, grp.text): key
-                for key, grp in to_translate.items()
+                self._executor.submit(
+                    self._translate_prepared, grp.text, protected, mapping
+                ): key
+                for key, (grp, protected, mapping) in to_translate.items()
             }
             for fut, key in futs.items():
                 try:
                     results[key] = fut.result()
                 except Exception:  # noqa: BLE001 - un text ratat nu strica restul
-                    log.warning("traducere esuata pentru un grup", exc_info=True)
-                    results[key] = to_translate[key].text
+                    log.warning("traducere eșuată pentru un grup", exc_info=True)
+                    results[key] = to_translate[key][0].text
 
         # 3) asamblam in ordinea originala
         blocks: list[Block] = []
