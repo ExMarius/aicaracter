@@ -32,6 +32,12 @@ class TextGroup:
     choice: bool = False
     # unde se afla numele vorbitorului (ca traducerea sa NU-l acopere)
     speaker_rect: tuple[int, int, int, int] | None = None
+    # textul-sursa, separat de nume; modul in-place acopera doar aceasta zona
+    source_rect: tuple[int, int, int, int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.source_rect is None:
+            self.source_rect = self.bbox
 
 
 def _is_speaker_candidate(text: str) -> bool:
@@ -56,7 +62,7 @@ def build_groups(lines: list[OcrLine], frame_height: int) -> list[TextGroup]:
         if is_noise(text) or len(text) < 3:
             continue
         bbox = group_bbox(g)
-        groups.append(TextGroup(lines=g, text=text, bbox=bbox))
+        groups.append(TextGroup(lines=g, text=text, bbox=bbox, source_rect=bbox))
 
     # 1) numele vorbitorului lipit ca primul rand al dialogului („Anastasya")
     for grp in groups:
@@ -67,6 +73,7 @@ def build_groups(lines: list[OcrLine], frame_height: int) -> list[TextGroup]:
             grp.lines = rest
             grp.text = group_text(rest)
             grp.bbox = group_bbox(rest)
+            grp.source_rect = grp.bbox
 
     # 2) numele vorbitorului ca bloc separat, lipit de dialogul de dedesubt
     for i, grp in enumerate(groups):
@@ -104,6 +111,11 @@ class Pipeline:
         self.min_group_score = min_group_score
         self.max_groups = max_groups
         self.max_new_per_frame = max_new_per_frame
+        # Pool-ul ramane cald: foloseste aceleasi conexiuni HTTP intre cadre,
+        # fara costul de a crea/distruge fire la fiecare ciclu OCR.
+        self._executor = ThreadPoolExecutor(
+            max_workers=max(1, max_new_per_frame), thread_name_prefix="rosubs-translate"
+        )
 
     # ------------------------------------------------------------------ ocr
     def read(self, frame_bgr: np.ndarray) -> list[OcrLine]:
@@ -136,6 +148,7 @@ class Pipeline:
             y=grp.bbox[1],
             rect=grp.bbox,
             badge=True,
+            source_rect=grp.source_rect or grp.bbox,
         )
 
     def blocks_for(self, groups: list[TextGroup]) -> list[Block]:
@@ -146,45 +159,49 @@ class Pipeline:
         mult `max_new_per_frame` texte noi pe ciclu; restul apar la urmatorul
         ciclu (sau instant, din cache).
         """
-        # 1) ce e eticheta (nume NPC) si ce e deja in cache: instant, fara retea
-        plan: list[tuple[TextGroup, str | None]] = []  # (grup, traducere sau None=de tradus)
-        to_translate: list[TextGroup] = []
+        # 1) Etichetele si cache hit-urile sunt instant. Deduplicam si textul
+        # nou din acelasi cadru: doua copii identice fac o singura cerere.
+        plan: list[tuple[TextGroup, str | None, str | None]] = []
+        to_translate: dict[str, TextGroup] = {}
         new_count = 0
         for grp in groups[: self.max_groups]:
             if is_label(grp.text):
-                plan.append((grp, grp.text))  # badge: aratam ca atare
+                plan.append((grp, grp.text, None))  # badge, fara cerere
                 continue
             protected, mapping = protect_terms(grp.text)
-            cached = self.translator._cache_get(cache_key(protected))
+            key = cache_key(protected)
+            cached = self.translator._cache_get(key)
             if cached is not None:
                 # cache-ul pastreaza raspunsul brut pentru textul protejat;
                 # restauram numele si aceleasi corectii ca dupa o cerere noua.
-                plan.append((grp, postprocess(restore_terms(cached, mapping))))
+                plan.append((grp, postprocess(restore_terms(cached, mapping)), None))
                 continue
-            if new_count >= self.max_new_per_frame:
-                break
-            new_count += 1
-            to_translate.append(grp)
-            plan.append((grp, None))
+            if key not in to_translate:
+                if new_count >= self.max_new_per_frame:
+                    break
+                to_translate[key] = grp
+                new_count += 1
+            plan.append((grp, None, key))
 
-        # 2) textele noi, in paralel
-        results: dict[int, str] = {}
+        # 2) textele noi, in paralel (o singura cerere pentru fiecare text unic)
+        results: dict[str, str] = {}
         if to_translate:
-            workers = min(len(to_translate), self.max_new_per_frame)
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futs = {pool.submit(self.translate_group, g.text): g for g in to_translate}
-                for fut, grp in futs.items():
-                    try:
-                        results[id(grp)] = fut.result()
-                    except Exception:  # noqa: BLE001 - un text ratat nu strica restul
-                        log.warning("traducere esuata pentru un grup", exc_info=True)
-                        results[id(grp)] = grp.text
+            futs = {
+                self._executor.submit(self.translate_group, grp.text): key
+                for key, grp in to_translate.items()
+            }
+            for fut, key in futs.items():
+                try:
+                    results[key] = fut.result()
+                except Exception:  # noqa: BLE001 - un text ratat nu strica restul
+                    log.warning("traducere esuata pentru un grup", exc_info=True)
+                    results[key] = to_translate[key].text
 
         # 3) asamblam in ordinea originala
         blocks: list[Block] = []
-        for grp, tr in plan:
+        for grp, tr, key in plan:
             if tr is None:
-                tr = results.get(id(grp), grp.text)
+                tr = results.get(key, grp.text)
             if not tr:
                 continue
             blocks.append(
@@ -196,10 +213,15 @@ class Pipeline:
                     y=grp.bbox[1],
                     rect=grp.bbox,
                     speaker_rect=grp.speaker_rect,
+                    source_rect=grp.source_rect or grp.bbox,
                     badge=is_label(grp.text),
                 )
             )
         return blocks
+
+    def close(self) -> None:
+        """Opreste worker-ele cand se inchide aplicatia."""
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 # ====================================================== grupare „tot ecranul"
@@ -233,8 +255,14 @@ def build_screen_groups(
             speaker_rect = (first.x1, first.y1, first.x2, first.y2)
             g = g[1:]
             text = group_text(g)
+        source_bbox = group_bbox(g)
         grp = TextGroup(
-            lines=g, text=text, bbox=full_bbox, speaker=speaker, speaker_rect=speaker_rect
+            lines=g,
+            text=text,
+            bbox=full_bbox,
+            speaker=speaker,
+            speaker_rect=speaker_rect,
+            source_rect=source_bbox,
         )
         if _CHOICE_RE.match(text) and len(text) < 90:
             grp.choice = True
@@ -371,13 +399,38 @@ class AsyncTranslator:
         self._thread = threading.Thread(target=self._loop, daemon=True, name="translator")
         self._thread.start()
 
+    @staticmethod
+    def _rect_key(rect: tuple[int, int, int, int] | None, quantum: int = 8):
+        if rect is None:
+            return None
+        return tuple(value // quantum for value in rect)
+
+    @classmethod
+    def _groups_key(cls, groups: list[TextGroup], signature: tuple = ()) -> tuple:
+        # O schimbare reala de pozitie trebuie sa redeseneze traducerea, dar
+        # rotunjim la 8px ca sa ignoram tremurul OCR de unu-doi pixeli.
+        return (
+            signature,
+            tuple(
+                (
+                    g.text,
+                    g.speaker,
+                    g.choice,
+                    cls._rect_key(g.bbox),
+                    cls._rect_key(g.source_rect),
+                    cls._rect_key(g.speaker_rect),
+                )
+                for g in groups
+            ),
+        )
+
     def submit(self, groups: list[TextGroup], signature: tuple = ()) -> None:
-        self.signature = signature
-        key = tuple((g.text, g.speaker) for g in groups)
-        if key == self._last_key:
-            return
-        self._last_key = key
+        key = self._groups_key(groups, signature)
         with self._cv:
+            if key == self._last_key:
+                return
+            self.signature = signature
+            self._last_key = key
             self._queue = [(groups, key)]  # pastram doar cel mai recent cadru
             self._cv.notify()
 
@@ -391,8 +444,11 @@ class AsyncTranslator:
                 groups, key = self._queue.pop(0)
                 self._queue = []
             blocks = self.pipeline.blocks_for(groups)
-            if blocks:
-                self._last_blocks = blocks
+            with self._cv:
+                if key != self._last_key or self._stop:
+                    continue  # un cadru mai nou a sosit; nu afisam rezultat invechit
+                if blocks:
+                    self._last_blocks = blocks
             self.on_blocks(blocks)
 
     @property
@@ -405,10 +461,33 @@ class AsyncTranslator:
             self._cv.notify_all()
 
 
-def same_scene(a: list[Block], b: list[Block]) -> bool:
-    if len(a) != len(b):
+def same_scene(
+    a: list[Block], b: list[Block], text_threshold: float = 0.82, rect_tolerance: int = 12
+) -> bool:
+    """Compara continutul SI pozitia, tolerant la zgomot mic OCR.
+
+    Daca aceeasi replica ajunge intr-o alta zona/monitor, trebuie redesenata;
+    doar compararea textului ar lasa caseta agatata la vechea pozitie.
+    """
+    if len(a) != len(b) or not a:
         return False
-    for x, y in zip(a, b):
-        if similarity(x.translation, y.translation) < 0.9:
+
+    unmatched = list(b)
+    for old in a:
+        old_rect = old.source_rect or old.rect
+        match_index = None
+        for i, new in enumerate(unmatched):
+            new_rect = new.source_rect or new.rect
+            if similarity(old.translation, new.translation) < text_threshold:
+                continue
+            if (old_rect is None) != (new_rect is None):
+                continue
+            if old_rect is not None and new_rect is not None:
+                if max(abs(x - y) for x, y in zip(old_rect, new_rect)) > rect_tolerance:
+                    continue
+            match_index = i
+            break
+        if match_index is None:
             return False
-    return True
+        unmatched.pop(match_index)
+    return not unmatched

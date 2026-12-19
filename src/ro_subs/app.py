@@ -26,7 +26,8 @@ from tkinter import ttk
 from .capture import Region, ScreenCapturer
 from .config import Config
 from .overlay import Overlay, RegionSelector, enable_dpi_awareness
-from .pipeline import AsyncTranslator, LineStabilizer, Pipeline, build_screen_groups
+from .pipeline import AsyncTranslator, LineStabilizer, Pipeline, build_screen_groups, same_scene
+from .placement import map_rect_to_screen
 from .translator import Translator
 from .types import Block
 from .win_util import (
@@ -291,10 +292,22 @@ class RoSubsApp:
         ).pack()
 
         self.var_orig = tk.BooleanVar(value=self.cfg.show_original)
-        ttk.Checkbutton(
-            self.root, text="Arata și textul original sub traducere", variable=self.var_orig,
-            command=self._toggle_original,
-        ).pack()
+        if self.cfg.panel_mode == "in-place":
+            self.var_orig.set(False)
+            tk.Label(
+                self.root,
+                text="Textul englez este acoperit; pe ecran rămâne o singură traducere.",
+                bg="#12151c",
+                fg="#9aa0aa",
+                font=("Segoe UI", 8),
+            ).pack()
+        else:
+            ttk.Checkbutton(
+                self.root,
+                text="Arata și textul original sub traducere",
+                variable=self.var_orig,
+                command=self._toggle_original,
+            ).pack()
 
         # zona de mesaje (test / preview / erori) - mereu vizibila in fereastra
         self.toast_var = tk.StringVar(value="")
@@ -557,10 +570,11 @@ class RoSubsApp:
             self._debug_dump_once(frame)
             log.info(
                 "DIAGNOSTIC: sursa=%s region=%s frame=%sx%s process_scale=%.2f "
-                "overlay=(%s,%s %sx%s) vizibil=%s mirrored=%s dpi_scale=%.2f",
+                "overlay=(%s,%s %sx%s) vizibil=%s capture_excluded=%s mirrored=%s dpi_scale=%.2f",
                 self.source.kind, region, frame.shape[1], frame.shape[0],
                 self.cfg.process_scale, *self.overlay._real_origin(),
-                self.overlay.width, self.overlay.height, self.overlay.visible, self.mirrored,
+                self.overlay.width, self.overlay.height, self.overlay.visible,
+                self.overlay.capture_excluded, self.mirrored,
                 self.root.winfo_fpixels("1i") / 96.0,
             )
             # unde s-a oprit lantul OCR -> traducere -> desen
@@ -672,7 +686,11 @@ class RoSubsApp:
         )
 
     def _toggle_original(self) -> None:
-        self.cfg.show_original = bool(self.var_orig.get())
+        if self.cfg.panel_mode == "in-place":
+            self.var_orig.set(False)
+            self.cfg.show_original = False
+        else:
+            self.cfg.show_original = bool(self.var_orig.get())
         self.pipeline.show_original = self.cfg.show_original
         self.cfg.save()
 
@@ -762,21 +780,8 @@ class RoSubsApp:
                             "OCR-ul citește textul, dar nu-l poate traduce.", 25)
 
     def _same_scene(self, blocks: list[Block]) -> bool:
-        """E acelasi dialog ca inainte? Comparam doar traducerea, tolerant la OCR."""
-        from .textutil import similarity
-
-        old = [b.translation for b in self._last_blocks if b.translation]
-        new = [b.translation for b in blocks if b.translation]
-        if not old or not new:
-            return False
-        # potrivim fiecare bloc nou cu unul vechi (ordinea poate varia putin)
-        for t in new:
-            if not any(similarity(t, o) > 0.82 for o in old):
-                return False
-        for o in old:
-            if not any(similarity(t, o) > 0.82 for t in new):
-                return False
-        return True
+        """Aceeasi replica in aceeasi pozitie, cu toleranta la zgomot OCR mic."""
+        return same_scene(self._last_blocks, blocks)
 
     def _game_in_front(self) -> bool:
         if not IS_WINDOWS:
@@ -915,6 +920,11 @@ class RoSubsApp:
                 if groups_all:
                     self._last_groups_seen = len(groups_all)
                     self._last_group_ts = time.time()
+                    # In-place este exclus din captura pe Windows modern, deci
+                    # OCR-ul vede textul-sursa de sub panou. Reinnoim durata
+                    # overlay-ului cat timp replica originala exista pe ecran.
+                    if self.cfg.panel_mode == "in-place" and self._last_blocks:
+                        self._last_blocks_ts = time.time()
                 # jocul scrie litera cu litera: nu traducem randul pana nu e gata
                 # daca totusi nu s-a afisat nimic de mult timp, traducem imediat
                 asteptare = self.stabilizer.settle
@@ -969,12 +979,17 @@ class RoSubsApp:
             log.debug("debug dump: %s", exc)
 
     def _apply_mask(self, frame) -> None:
-        """Acopera cutiile noastre de traducere din captura.
+        """Fallback: acopera cutiile noastre daca Windows le include in captura.
 
-        Fara asta, OCR-ul citeste propria traducere si o retraduce la nesfarsit
-        (de aici textele amestecate si palpairea).
+        Pe Windows modern, WDA_EXCLUDEFROMCAPTURE lasa OCR-ul sa vada engleza
+        de sub overlay si nu e nevoie de masca. Fara excludere, masca evita ca
+        OCR-ul sa citeasca propria traducere si sa intre intr-un ciclu.
         """
-        if not self._drawn_rects:
+        if (
+            not self._drawn_rects
+            or not self.overlay.visible
+            or self.overlay.capture_excluded
+        ):
             return
         region = self._current_region()
         if region is None:
@@ -1046,14 +1061,15 @@ class RoSubsApp:
         sx = region.width / fw
         sy = region.height / fh
         for grp in groups:
-            x1, y1, x2, y2 = grp.bbox
-            y1, y2 = min(y1, y2), max(y1, y2)
-            grp.bbox = (
-                int(region.x + x1 * sx),
-                int(region.y + y1 * sy),
-                int(region.x + x2 * sx),
-                int(region.y + y2 * sy),
-            )
+            grp.bbox = map_rect_to_screen(grp.bbox, region.x, region.y, sx, sy)
+            if grp.source_rect is not None:
+                grp.source_rect = map_rect_to_screen(
+                    grp.source_rect, region.x, region.y, sx, sy
+                )
+            if grp.speaker_rect is not None:
+                grp.speaker_rect = map_rect_to_screen(
+                    grp.speaker_rect, region.x, region.y, sx, sy
+                )
 
     def status_var_async(self, text: str) -> None:
         self.root.after(0, self.status_var.set, text)
@@ -1063,6 +1079,7 @@ class RoSubsApp:
         self.running = False
         try:
             self.async_tr.stop()
+            self.pipeline.close()
         except Exception:  # noqa: BLE001
             pass
         if self.capturer:

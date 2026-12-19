@@ -12,19 +12,24 @@ import platform
 import tkinter as tk
 from tkinter import font as tkfont
 
-from .placement import place_box
+from .placement import place_box, place_in_place_box
+from .theme import (
+    FG_BORDER,
+    FG_CHOICE,
+    FG_ORIGINAL,
+    FG_SPEAKER,
+    FG_TRANSLATION,
+    PANEL_BG_DEFAULT,
+    TRANSPARENT_KEY,
+    normalize_panel_bg,
+)
 from .types import Block
 
 log = logging.getLogger(__name__)
 
 IS_WINDOWS = platform.system() == "Windows"
 
-BG = "#0d0d12"
-FG_TRANSLATION = "#ffffff"
-FG_SPEAKER = "#ffd257"
-FG_ORIGINAL = "#9aa0aa"
-FG_CHOICE = "#8fd3ff"
-FG_BORDER = "#2a2f3a"
+BG = TRANSPARENT_KEY  # alias istoric pentru cheia de transparenta
 
 
 def enable_dpi_awareness() -> None:
@@ -105,11 +110,34 @@ def _make_colorkey_transparent(window: tk.Misc, color: str) -> bool:
         return False
 
 
-class Overlay:
-    """Deseneaza traducerea EXACT peste textul original din joc.
+def _exclude_from_capture(window: tk.Misc) -> bool:
+    """Ascunde overlay-ul din capturi, dar il lasa vizibil jucatorului.
 
-    Fereastra e mare cat tot desktopul, dar TRANSPARENTA: se vad doar cutiile
-    desenate peste texte. E mereu deasupra si click-through (nu fura click-uri).
+    WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+) lasa captura RoSubs sa vada
+    originalul jocului de sub caseta opaca. Astfel putem verifica linia-sursa
+    si oprim auto-traducerea fara sa mascăm engleza sau sa facem overlay-ul sa
+    clipeasca. Daca API-ul nu exista, aplicatia foloseste masca clasica.
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+        fn = user32.SetWindowDisplayAffinity
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        # WDA_EXCLUDEFROMCAPTURE = 0x11 (Windows 10 version 2004+)
+        return bool(fn(hwnd, 0x00000011))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("nu pot exclude overlay-ul din captura: %s", exc)
+        return False
+
+
+class Overlay:
+    """Acopera textul englez cu o caseta opaca si traducere neagra.
+
+    Fereastra e mare cat tot desktopul, dar TRANSPARENTA in afara panourilor:
+    se vad casetele desenate peste sursa, fara sa fure click-urile jocului.
     """
 
     def __init__(
@@ -119,8 +147,8 @@ class Overlay:
         y: int,
         width: int,
         height: int,
-        mode: str = "overlay",
-        bg: str = "#0b0b10",
+        mode: str = "in-place",
+        bg: str = PANEL_BG_DEFAULT,
         alpha: float = 0.85,
         click_through: bool = True,
         font_family: str | None = None,
@@ -130,8 +158,13 @@ class Overlay:
         self.y = y
         self.width = max(200, width)
         self.height = max(200, height)
-        self.mode = mode
-        self.bg = bg
+        self.mode = mode if mode in ("overlay", "in-place") else "in-place"
+        self.panel_bg = normalize_panel_bg(bg)
+        # Cheia e separata de suprafata panoului: cutiile opace trebuie sa
+        # aiba o culoare diferita, altfel Windows le-ar face si pe ele invizibile.
+        if self.panel_bg.lower() == BG.lower():
+            self.panel_bg = PANEL_BG_DEFAULT
+        self.bg = self.panel_bg  # compatibilitate pentru setarile/logurile existente
         self.alpha = alpha
         self.visible = False
         self._manual = False
@@ -141,12 +174,12 @@ class Overlay:
         self.top.withdraw()
         self.top.overrideredirect(True)
         self.top.attributes("-topmost", True)
-        self.top.configure(bg=self.bg)
+        self.top.configure(bg=BG)
         self._place_window()
 
         try:
             self.canvas = tk.Canvas(
-                self.top, bg=self.bg, highlightthickness=0, bd=0,
+                self.top, bg=BG, highlightthickness=0, bd=0,
                 width=self.width, height=self.height,
             )
             self.canvas.pack(fill="both", expand=True)
@@ -154,12 +187,15 @@ class Overlay:
             log.error("nu pot crea panoul de traducere: %s", exc)
             self.canvas = None
 
-        # transparenta PE PIXELI: culoarea de fundal devine invizibila,
-        # raman doar dreptunghiurile/textul desenat (cheia = culoarea `bg`)
+        # Fundalul ferestrei devine invizibil; panourile folosesc panel_bg, care
+        # este opac si diferit de aceasta cheie.
         self.colorkey_ok = False
+        self.capture_excluded = False
         if IS_WINDOWS:
             self.top.update_idletasks()
-            self.colorkey_ok = _make_colorkey_transparent(self.top, self.bg)
+            self.colorkey_ok = _make_colorkey_transparent(self.top, BG)
+            self.capture_excluded = _exclude_from_capture(self.top)
+            log.info("overlay exclus din captura Windows: %s", self.capture_excluded)
         if not self.colorkey_ok:
             try:
                 self.top.attributes("-alpha", 0.96)
@@ -252,7 +288,14 @@ class Overlay:
         coordonatele; aici doar desenam normal (parametru pastrat pentru API)."""
         key = (
             tuple(
-                (b.speaker, b.translation, b.choice, b.rect, b.original if show_original else "")
+                (
+                    b.speaker,
+                    b.translation,
+                    b.choice,
+                    b.rect,
+                    b.source_rect,
+                    b.original if show_original else "",
+                )
                 for b in blocks
             ),
             show_original, self.mode,
@@ -265,10 +308,12 @@ class Overlay:
         self._sync_size()
         self._last_blocks_snapshot = list(blocks)
         drawn = sorted((b for b in blocks if b.rect and b.translation), key=lambda b: b.rect[1])
+        # dreptunghiurile reale desenate (mascate din captura urmatoare pentru OCR)
+        self.last_boxes = []
         for b in drawn:
-            self._draw_block(b, show_original=show_original)
-        # dreptunghiurile ocupate (pentru mascarea din captura urmatoare)
-        self.last_boxes = [self._box_rect(b, show_original) for b in drawn]
+            rect = self._draw_block(b, show_original=show_original)
+            if rect:
+                self.last_boxes.append(rect)
 
     def _avoid_speaker(self, b: Block, x: int, y: int, box_w: int, box_h: int) -> int:
         """Muta cutia daca ar acoperi numele vorbitorului („Chagin", „Paimon")."""
@@ -325,31 +370,13 @@ class Overlay:
                 pass
         return self.x, self.y
 
-    def _box_rect(self, b: Block, show_original: bool) -> tuple[int, int, int, int]:
-        """Cutia (in coordonate de ECRAN) pe care o va ocupa traducerea.
-
-        Estimare generoasa: acopera si cazul in care textul se imparte pe
-        mai multe randuri, ca mascarea din captura sa prinda tot.
-        """
-        ox, oy = self._real_origin()
-        assert b.rect is not None
-        x1, y1, x2, y2 = b.rect
-        ow, oh = max(1, x2 - x1), max(1, y2 - y1)
-        # numele de deasupra NPC-urilor sunt mici: cutia trebuie sa le acopere
-        # frumos, nu sa fie un panou lat cat jumatate de ecran
-        if oh <= 24 and len(b.original) <= 26:
-            w = max(60, ow + 10)
-            h = max(20, oh + 12)
-        else:
-            w = max(140, int(ow * 1.7))
-            h = max(34, int(oh * 2.6))
-        x = max(ox + 2, min((x1 + x2) // 2 - w // 2, ox + self.width - w - 2))
-        y = max(oy + 2, min(y1 - h - 4, oy + self.height - h - 2))
-        return x, y, x + w, y + h
-
-    def _draw_block(self, b: Block, show_original: bool) -> None:
-        assert b.rect is not None
-        x1, y1, x2, y2 = b.rect
+    def _draw_block(self, b: Block, show_original: bool) -> tuple[int, int, int, int] | None:
+        """Deseneaza un singur bloc si intoarce caseta reala in pixeli de ecran."""
+        if not b.rect:
+            return None
+        in_place = self.mode == "in-place"
+        source_rect = (b.source_rect or b.rect) if in_place else b.rect
+        x1, y1, x2, y2 = source_rect
         # coordonate relative la fereastra overlay (origine reala, nu presupusa)
         ox, oy = self._real_origin()
         x1 -= ox
@@ -359,10 +386,10 @@ class Overlay:
 
         orig_w = max(90, x2 - x1)
         orig_h = max(18, y2 - y1)
-        # fontul se potriveste pe inaltimea textului original (ca sa "intre" in loc)
-        base = self.base_font_size
+        # Fontul urmeaza dimensiunea textului jocului; literele negre sunt
+        # redesenate pe un fundal opac, deci nu se amesteca cu sursa engleza.
         est_size = max(9, int(orig_h * 0.62))
-        size = min(base, est_size)
+        size = min(self.base_font_size, est_size)
         if size != getattr(self, "_cur_size", None):
             self._cur_size = size
             try:
@@ -372,60 +399,95 @@ class Overlay:
             except tk.TclError:
                 pass
 
-        prefix = "▸ " if b.choice else ("• " if getattr(b, "badge", False) else "")
+        # In-place inlocuieste originalul, deci nu adauga badge-uri, numele
+        # vorbitorului sau engleza inca o data in aceeasi caseta.
+        prefix = "" if in_place else ("▸ " if b.choice else ("• " if b.badge else ""))
         text = prefix + b.translation
         pad_x, pad_y = 7, 3
         short_label = orig_h <= 24 and len(text) <= 30
-        if short_label:
-            lines = [text]  # numele NPC: un singur rand, centrat, fara rupere
+        line_h = self.f_ro.metrics("linespace") + 1
+        show_original_here = show_original and not in_place
+        show_speaker_here = bool(b.speaker) and not in_place
+
+        if in_place:
+            # Pastram caseta aproape de latimea sursei; pana la 25% in plus
+            # este permis pentru romana, care uneori e mai lunga decat engleza.
+            max_box_w = min(self.width - 4, max(orig_w, int(orig_w * 1.25)))
+            content_w = max(1, max_box_w - 2 * pad_x)
+            lines = [text] if short_label else self._wrap(text, content_w, self.f_ro)
+        elif short_label:
+            lines = [text]
         else:
             lines = self._wrap(text, int(orig_w * 1.6), self.f_ro)
-        line_h = self.f_ro.metrics("linespace") + 1
-        need_w = max(self.f_ro.measure(ln) for ln in lines) + 2 * pad_x
-        box_w = min(
-            int(max(orig_w, need_w)),
-            int(self.width * 0.9),
-        )
-        box_h = len(lines) * line_h + 2 * pad_y
-        if b.speaker:
-            box_h += self.f_speaker.metrics("linespace")
-        if show_original:
-            box_h += self.f_small.metrics("linespace")
 
-        if self.mode == "in-place":
-            box_w = orig_w
+        need_w = max(self.f_ro.measure(line) for line in lines) + 2 * pad_x
+        if in_place:
+            box_w = min(max(orig_w, need_w), self.width - 4)
+        else:
+            box_w = min(max(orig_w, need_w), int(self.width * 0.9))
+        box_h = len(lines) * line_h + 2 * pad_y
+        if show_speaker_here:
+            box_h += self.f_speaker.metrics("linespace")
+        if show_original_here:
+            box_h += self.f_small.metrics("linespace")
+        if in_place:
+            # Acopera si textul sursa daca jocul il deseneaza pe mai multe randuri.
             box_h = max(box_h, orig_h + 4)
 
-        # centrat pe text (orizontal), deasupra lui; daca nu incape sus,
-        # il asezam peste text (mereu in interiorul ecranului)
         cx = (x1 + x2) // 2
-        x = cx - box_w // 2
-        x = max(2, min(x, self.width - box_w - 2))
-        if self.mode == "in-place":
-            x = max(2, min(cx - box_w // 2, self.width - box_w - 2))
-            y = max(2, min(y1 - 2, self.height - box_h - 2))
-        else:
-            # aceeasi geometrie ca in teste (placement.place_box)
+        if in_place:
+            speaker_rect = getattr(b, "speaker_rect", None)
+            if speaker_rect:
+                speaker_rect = (
+                    speaker_rect[0] - ox,
+                    speaker_rect[1] - oy,
+                    speaker_rect[2] - ox,
+                    speaker_rect[3] - oy,
+                )
+            x, y = place_in_place_box(
+                (x1, y1, x2, y2),
+                box_w,
+                box_h,
+                self.width,
+                self.height,
+                speaker_rect=speaker_rect,
+            )
+        elif self.mode == "overlay":
+            # Aceeasi geometrie ca in teste; rezerva si loc pentru un nume pe
+            # care OCR-ul il rateaza (galben, mic, pe fundal incarcat).
             sr = getattr(b, "speaker_rect", None)
-            # dialogurile au (aproape mereu) un nume de vorbitor deasupra, pe
-            # care OCR-ul il rateaza des (galben, mic, pe fundal incarcat):
-            # rezervam spatiu pentru el, ca sa nu-l acoperim niciodata.
             name_space = 0 if (b.badge or b.choice) else int(line_h * 2.2)
             x, y = place_box(
                 (x1 + ox, y1 + oy, x2 + ox, y2 + oy),
-                box_w, box_h, self.width, self.height,
+                box_w,
+                box_h,
+                self.width,
+                self.height,
                 speaker_rect=sr,
                 name_space=name_space,
             )
             x -= ox
             y -= oy
+        else:
+            x = max(2, min(cx - box_w // 2, self.width - box_w - 2))
+            y = max(2, min(y1, self.height - box_h - 2))
 
-        # cutia are EXACT culoarea de fundal -> "gaura" transparenta cu text
-        self.canvas.create_rectangle(x, y, x + box_w, y + box_h, fill=self.bg, outline=FG_BORDER)
-        ty = y + pad_y
-        if b.speaker:
+        # Fondul panoului este intentionat DIFERIT de cheia transparenta BG.
+        # Astfel acopera literele englezesti, iar masca din captura evita
+        # recitirea traducerii de catre OCR la cadrul urmator.
+        self.canvas.create_rectangle(
+            x, y, x + box_w, y + box_h, fill=self.panel_bg, outline=FG_BORDER
+        )
+        content_h = len(lines) * line_h
+        ty = y + (max(pad_y, (box_h - content_h) // 2) if in_place else pad_y)
+        if show_speaker_here:
             self.canvas.create_text(
-                x + pad_x, ty, text=b.speaker, anchor="nw", fill=FG_SPEAKER, font=self.f_speaker
+                x + pad_x,
+                ty,
+                text=b.speaker,
+                anchor="nw",
+                fill=FG_SPEAKER,
+                font=self.f_speaker,
             )
             ty += self.f_speaker.metrics("linespace")
         for line in lines:
@@ -433,11 +495,17 @@ class Overlay:
                 x + pad_x, ty, text=line, anchor="nw", fill=FG_TRANSLATION, font=self.f_ro
             )
             ty += line_h
-        if show_original and b.original:
+        if show_original_here and b.original:
             self.canvas.create_text(
-                x + pad_x, ty, text=b.original[:160], anchor="nw",
-                fill=FG_ORIGINAL, font=self.f_small,
+                x + pad_x,
+                ty,
+                text=b.original[:160],
+                anchor="nw",
+                fill=FG_ORIGINAL,
+                font=self.f_small,
             )
+
+        return (int(x + ox), int(y + oy), int(x + ox + box_w), int(y + oy + box_h))
 
 
     def show(self, visible: bool) -> None:
@@ -448,9 +516,14 @@ class Overlay:
             self.top.deiconify()
             self.top.attributes("-topmost", True)
             self.top.lift()
+            if IS_WINDOWS and not self.capture_excluded:
+                self.top.update_idletasks()
+                self.capture_excluded = _exclude_from_capture(self.top)
+                log.info("overlay exclus din captura Windows: %s", self.capture_excluded)
             self._last_key = ()
         else:
             self.canvas.delete("all")
+            self.last_boxes = []
             self.top.withdraw()
 
     def toggle(self) -> bool:
@@ -462,13 +535,17 @@ class Overlay:
         if self.canvas is None:
             return
         self.canvas.delete("all")
+        self.last_boxes = []
         for b in getattr(self, "_last_blocks_snapshot", []):
-            self._draw_block(b, show_original=show_original)
+            rect = self._draw_block(b, show_original=show_original)
+            if rect:
+                self.last_boxes.append(rect)
 
     def clear(self) -> None:
         if self.canvas is None:
             return
         self.canvas.delete("all")
+        self.last_boxes = []
         self._last_key = ()
 
 

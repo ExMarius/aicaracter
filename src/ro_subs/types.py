@@ -20,3 +20,9 @@ class Block:
     badge: bool = False
     # dreptunghiul numelui vorbitorului (in pixeli de ecran) - nu desenam peste el
     speaker_rect: tuple[int, int, int, int] | None = None
+    # dreptunghiul exact al textului sursa, fara numele vorbitorului
+    source_rect: tuple[int, int, int, int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.source_rect is None:
+            self.source_rect = self.rect

@@ -19,6 +19,67 @@ def _overlaps(a: Rect, b: Rect) -> bool:
     return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
 
 
+def map_rect_to_screen(
+    rect: Rect,
+    origin_x: int,
+    origin_y: int,
+    scale_x: float,
+    scale_y: float,
+) -> Rect:
+    """Converteste un dreptunghi din cadrul OCR in pixeli fizici de ecran."""
+    x1, y1, x2, y2 = rect
+    return (
+        int(origin_x + x1 * scale_x),
+        int(origin_y + y1 * scale_y),
+        int(origin_x + x2 * scale_x),
+        int(origin_y + y2 * scale_y),
+    )
+
+
+def place_in_place_box(
+    source_rect: Rect,
+    box_w: int,
+    box_h: int,
+    screen_w: int,
+    screen_h: int,
+    speaker_rect: Rect | None = None,
+    gap: int = 2,
+) -> tuple[int, int]:
+    """Pune cutia opaca exact peste textul sursa, fara sa atinga numele.
+
+    Coordonatele sunt locale ferestrei overlay. Daca traducerea trebuie sa fie
+    mai inalta decat zona OCR si nu incape jos, o ridicam doar cat e necesar;
+    daca asta ar acoperi un nume detectat, o asezam imediat sub nume.
+    """
+    x1, y1, x2, y2 = source_rect
+    box_w = min(max(1, box_w), max(1, screen_w - 4))
+    box_h = min(max(1, box_h), max(1, screen_h - 4))
+    x = max(2, min((x1 + x2) // 2 - box_w // 2, screen_w - box_w - 2))
+    y = max(2, min(y1, screen_h - box_h - 2))
+
+    if not speaker_rect:
+        return x, y
+
+    nx1, ny1, nx2, ny2 = speaker_rect
+    current = (x, y, x + box_w, y + box_h)
+    if not _overlaps(current, speaker_rect):
+        return x, y
+
+    # In mod normal sursa incepe sub nume; daca panoul a fost mutat la margine,
+    # il pastram sub speaker inainte sa incercam orice deplasare laterala.
+    below = max(y1, ny2 + gap)
+    if below + box_h <= screen_h - 2:
+        return x, below
+
+    right = nx2 + 6
+    if right + box_w <= screen_w - 2:
+        return right, y
+    left = nx1 - box_w - 6
+    if left >= 2:
+        return left, y
+    return x, y
+
+
 def place_box(
     text_rect: Rect,
     box_w: int,

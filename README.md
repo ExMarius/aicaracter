@@ -4,7 +4,7 @@ Citește tot ce apare pe ecran și **scrie traducerea în română peste textul 
 în același loc — ca și cum jocul ar fi tradus. Jocul rămâne nemodificat:
 aplicația doar „privește” ecranul.
 
-![previzualizare](docs/overlay_preview.png)
+![Traducerea acoperă originalul și îl înlocuiește cu text negru în română](docs/overlay_in_place_preview.png)
 
 ## Pornire fără nicio instalare (recomandat)
 
@@ -55,12 +55,9 @@ detectează.
   literă cu literă; dacă traducem din prima, româna se „umple” treptat și pâlpâie.
   Cu bifa pornită, traducerea apare **dintr-o dată, întreagă**, după ce rândul s-a terminat.
   (Etichetele fixe, fără punct la sfârșit, apar după 2,5 secunde.)
-- **Arată și textul original** — bifează dacă vrei engleza sub traducere (implicit: doar română, mai lizibil).
+- În modul implicit **înlocuire directă**, caseta crem opacă acoperă engleza, iar româna apare cu litere negre în același loc. Pe Windows 10 2004+ propriul overlay e exclus din captura folosită de OCR, care poate urmări replica originală de sub casetă; pe sisteme mai vechi se folosește masca de siguranță. Nu retraduce propria traducere și nu rămân două texte suprapuse.
 - **Tot ecranul** — revii de la o zonă la monitorul întreg.
-- **panel_mode**: `"overlay"` (implicit — cutii peste textul tradus) sau `"in-place"`
-  (acoperă rândul englez). **font_size**, **panel_bg**, **panel_opacity** —
-  în `%APPDATA%\RoSubsGenshin\config.json`.
-  Textul deja tradus e ținut în `subs_cache.sqlite` → a doua oară apare instant.
+- **font_size** și **panel_bg** se pot ajusta în `%APPDATA%\RoSubsGenshin\config.json`. Setările vechi sunt migrate automat la modul de înlocuire. Textul deja tradus e ținut în `subs_cache.sqlite` → a doua oară apare instant.
 
 ## Sfaturi pentru Genshin
 
@@ -87,6 +84,10 @@ cd src && python -m ro_subs.app --list            # ce monitoare / aplicații ve
 python -m ro_subs.app --quick                     # pornire fără fereastra de configurare
 python -m pytest tests -q                         # teste
 ```
+
+Corpusul de regresie verifică texte complexe cu ghilimele, apostrofuri posesive,
+elipse, liniuțe, mai multe propoziții, ore/date, numere, monede și procente;
+folosește răspunsuri simulate, deci testele nu depind de internet.
 
 Probă fără joc, pe o captură de ecran (scrie JSON + imaginea cu traducerea):
 

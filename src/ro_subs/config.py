@@ -7,6 +7,8 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .theme import PANEL_BG_DEFAULT, normalize_panel_bg
+
 APP_NAME = "RoSubsGenshin"
 
 
@@ -39,9 +41,9 @@ class Config:
     quick_translate: bool = True   # traduce si numele/etichetele mici (mai rapid)
     speed_mode: str = "fast"       # "fast" (implicit) sau "normal"
     auto_hide: bool = True         # ascunde overlay-ul cand nu e text
-    panel_mode: str = "overlay"    # "overlay" (cutii peste text) sau "in-place" (peste randul englez)
-    panel_bg: str = "#0b0b10"      # culoarea cutiilor de traducere
-    panel_opacity: float = 0.78    # 0.0 transparent .. 1.0 opac
+    panel_mode: str = "in-place"  # acopera engleza si afiseaza o singura traducere
+    panel_bg: str = PANEL_BG_DEFAULT  # panou opac, deschis, pentru text negru
+    panel_opacity: float = 0.78    # pastrat pentru compatibilitate; textul in-place e opac
     mirror_fix: bool = True        # corecteaza capturile oglindite (DXGI flip)
     font_size: int = 18
     # traducere
@@ -60,6 +62,10 @@ class Config:
     follow_game_window: bool = True
     game_window_titles: list[str] = field(default_factory=lambda: ["Genshin Impact"])
 
+    def __post_init__(self) -> None:
+        if self.panel_mode == "in-place":
+            self.show_original = False
+
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
         p = path or DEFAULT_CONFIG_PATH
@@ -67,7 +73,21 @@ class Config:
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
                 known = {f for f in cls.__dataclass_fields__}
-                return cls(**{k: v for k, v in data.items() if k in known})
+                data = {k: v for k, v in data.items() if k in known}
+
+                # Migrare automata de la vechiul stil: cutii transparente albe
+                # pe textul englez au lasat originalul vizibil si OCR-ul il
+                # putea citi din nou. Inlocuim vechiul default cu panou opac.
+                if data.get("panel_mode", "overlay") == "overlay":
+                    data["panel_mode"] = "in-place"
+                if data.get("panel_mode") not in {"in-place", "overlay"}:
+                    data["panel_mode"] = "in-place"
+                data["panel_bg"] = normalize_panel_bg(
+                    data.get("panel_bg", "#0b0b10")
+                )
+                if data.get("panel_mode", "in-place") == "in-place":
+                    data["show_original"] = False
+                return cls(**data)
             except Exception:  # noqa: BLE001 - config corupt -> default
                 pass
         return cls()

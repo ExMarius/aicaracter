@@ -15,7 +15,7 @@ KEEP = {
     "Nod-Krai", "Khaenri'ah", "Snezhnaya", "Dragonspine", "Enkanomiya", "Chasm",
     "Sumeru City", "Celestia", "Abyss", "Fatui", "Harbinger", "Harbingers",
     # elemente / puteri
-    "Gnosis", "Vision", "Delusion", "Archon", "Archons", "Elemental",
+    "Gnosis", "Gnoses", "Vision", "Delusion", "Archon", "Archons", "Elemental",
     "Pyro", "Hydro", "Anemo", "Electro", "Dendro", "Cryo", "Geo",
     # personaje (cele cu nume care se traduc prost)
     "Paimon", "Traveler", "Lumine", "Aether", "Anastasya", "Katheryne",
@@ -65,14 +65,26 @@ _WORD_BOUNDARY = r"(?<![\w'’]){}(?![\w'’])"
 
 
 def protect_terms(text: str) -> tuple[str, dict[str, str]]:
-    """Inlocuieste numele proprii cu tokeni ca Google sa nu le strice."""
+    """Inlocuieste numele proprii cu tokeni ca Google sa nu le strice.
+
+    Pastreaza si posesivul englezesc (Traveler's / Harbingers’), altfel numele
+    ramane expus traducerii tocmai in frazele cu gramatica mai complicata.
+    """
     mapping: dict[str, str] = {}
     for i, term in enumerate(sorted(KEEP, key=len, reverse=True)):
-        pattern = re.compile(_WORD_BOUNDARY.format(re.escape(term)), re.IGNORECASE)
+        pattern = re.compile(
+            rf"(?<![\\w'’])(?P<term>{re.escape(term)})(?P<poss>['’][sS]?)?(?![\\w'’])",
+            re.IGNORECASE,
+        )
         if pattern.search(text):
             token = f"⟦{i}⟧"
-            text = pattern.sub(token, text)
-            mapping[token] = term
+
+            def replace(match: re.Match, *, token=token, term=term) -> str:
+                suffix = match.group("poss") or ""
+                mapping[token] = term + suffix
+                return token
+
+            text = pattern.sub(replace, text)
     return text, mapping
 
 
@@ -100,7 +112,23 @@ def apply_glossary(text: str) -> str:
 
 
 def postprocess(text: str) -> str:
+    """Corecteaza termenii jocului si spatierea punctuatiei dupa traducere."""
     text = apply_glossary(text)
-    text = re.sub(r"\s+([,.!?;:])", r"\1", text)
+    # O elipsa poate avea intentionat un spatiu dupa cuvantul anterior; o
+    # protejam cat timp corectam spatiile gresite dinaintea virgulelor/semnelor.
+    ellipses: dict[str, str] = {}
+
+    def keep_ellipsis(match: re.Match) -> str:
+        token = f"\ue000{len(ellipses)}\ue001"
+        ellipses[token] = match.group(0)
+        return token
+
+    text = re.sub(r"…|\.{3,}", keep_ellipsis, text)
+    # „Da , sigur ! ” -> „Da, sigur!”; pastram ghilimelele si parantezele lipite.
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    text = re.sub(r"\s+([”’»\)\]\}\"'])", r"\1", text)
+    text = re.sub(r"([„“‘«(\[\{])\s+", r"\1", text)
     text = re.sub(r"\s{2,}", " ", text)
+    for token, original in ellipses.items():
+        text = text.replace(token, original)
     return text.strip()

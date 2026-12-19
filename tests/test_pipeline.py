@@ -154,3 +154,34 @@ def test_pipeline_restores_glossary_terms_from_cache():
     )
     block = Pipeline(CachedTranslator()).blocks_for([group])[0]
     assert block.translation == "The Gnosis is here."
+
+
+def test_pipeline_deduplicates_identical_new_dialogue_in_one_frame():
+    """Doua blocuri identice folosesc o singura cerere de traducere."""
+    from ro_subs.pipeline import Pipeline, TextGroup
+    from ro_subs.translator import Translator
+
+    class CountingTranslator(Translator):
+        def __init__(self):
+            self.calls = []
+
+        def _cache_get(self, key):
+            return None
+
+        def translate(self, text, source=None, target=None):
+            self.calls.append(text)
+            return "RO: " + text
+
+    text = "This complete dialogue line is repeated."
+    groups = [
+        TextGroup(lines=[], text=text, bbox=(100, 100, 700, 140)),
+        TextGroup(lines=[], text=text, bbox=(100, 300, 700, 340)),
+    ]
+    translator = CountingTranslator()
+    blocks = Pipeline(
+        translator, max_groups=2, max_new_per_frame=2
+    ).blocks_for(groups)
+
+    assert translator.calls == [text]
+    assert len(blocks) == 2
+    assert [block.translation for block in blocks] == ["RO: " + text] * 2
