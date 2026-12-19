@@ -32,7 +32,22 @@ jobs:
           python -c "import tkinter; print('tkinter OK', tkinter.TkVersion)"
 
       - name: Verifica logica (teste fara OCR)
-        run: python -m pytest tests -q -k "not ocr_reads_demo"
+        shell: pwsh
+        run: |
+          $log = & python -m pytest tests -q -k "not ocr_reads_demo" --tb=short 2>&1
+          $testExit = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host "$_" }
+          if ($testExit -ne 0) {
+            $failures = $log | ForEach-Object { "$_" } | Where-Object { $_ -match '^(FAILED|ERROR)\s+' }
+            foreach ($failure in $failures) {
+              $escaped = $failure.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Output "::error title=Pytest failure::$escaped"
+            }
+            if (-not $failures) {
+              Write-Output "::error title=Pytest failure::Pytest exited $testExit; inspect the preceding output."
+            }
+          }
+          exit $testExit
 
       - name: Construieste RoSubs.exe
         run: >
