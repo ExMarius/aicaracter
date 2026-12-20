@@ -26,7 +26,15 @@ from tkinter import ttk
 from .capture import Region, ScreenCapturer
 from .config import Config
 from .overlay import Overlay, RegionSelector, enable_dpi_awareness
-from .pipeline import AsyncTranslator, LineStabilizer, Pipeline, build_screen_groups, same_scene
+from .pipeline import (
+    AsyncTranslator,
+    EmptyTextDebounce,
+    LineStabilizer,
+    Pipeline,
+    build_screen_groups,
+    matching_source_blocks,
+    same_scene,
+)
 from .placement import map_rect_to_screen
 from .translator import Translator
 from .types import Block
@@ -139,7 +147,7 @@ class RoSubsApp:
         self._manual_override = False
         self._overlay_hold_until = 0.0
         self._translate_ok: bool | None = None
-        self._no_text_rounds = 0
+        self._empty_text = EmptyTextDebounce(grace=1.0)
         self._last_draw_ts = 0.0
         self._last_groups_seen = 0
         self._last_group_ts = 0.0
@@ -696,16 +704,23 @@ class RoSubsApp:
 
     def _on_blocks(self, blocks: list[Block]) -> None:
         if not blocks:
-            return  # un cadru gol nu are voie sa stearga ce e deja pe ecran
+            # Cadrele fara text sunt debounced pe firul OCR; un callback gol
+            # izolat nu trebuie sa palpaie overlay-ul.
+            return
         try:
             self.root.after(0, self._apply_blocks, blocks)
         except RuntimeError:
             pass  # fereastra s-a inchis
 
     def _draw_fallback(self) -> None:
-        """Daca UI-ul a ramas in urma, redeseneaza ultimele blocuri primite."""
+        """Redeseneaza cache-ul doar daca el corespunde continutului curent."""
         blocks = self.async_tr.last_blocks
-        if blocks and not self.overlay.visible:
+        if (
+            blocks
+            and self._last_blocks
+            and not self.overlay.visible
+            and same_scene(self._last_blocks, blocks)
+        ):
             self._apply_blocks(blocks)
 
     def _log_placement(self, blocks: list[Block]) -> None:
@@ -724,48 +739,75 @@ class RoSubsApp:
         except Exception as exc:  # noqa: BLE001
             log.debug("log plasare: %s", exc)
 
-    def _apply_blocks(self, blocks: list[Block]) -> None:
-        # daca OCR-ul nu mai gaseste text (pentru ca am mascat propriile cutii),
-        # pastram ultima traducere pana dispare din joc - dar nu la nesfarsit:
-        # cand scena se schimba, vechea traducere trebuie SA DISPARA, altfel
-        # ramane agatata si pare ca "nu mai traduce nimic".
-        now = time.time()
-        if blocks:
-            if self._same_scene(blocks):
-                if now - self._last_blocks_ts > 6.0:
-                    # nu mai e "acelasi cadru": e o linie muribunda tinuta artificial
-                    self._last_blocks = []
-                    return
-                self._last_blocks_ts = now  # doar reinnoim "prospetimea"
-                # reimprospatam desenul la fiecare ~6s (jocul poate sterge suprapunerea)
-                if self.overlay.visible and now - self._last_draw_ts > 6.0:
-                    self.overlay.force_redraw(show_original=self.cfg.show_original)
-                    self._last_draw_ts = now
-                return
-            self._last_draw_ts = now
-            # daca mascarea ne-a furat numele vorbitorului, il luam din cadrul anterior
-            prev = {b.translation: b.speaker for b in self._last_blocks if b.speaker}
-            for b in blocks:
-                if not b.speaker:
-                    b.speaker = prev.get(b.translation, "")
-            self._last_blocks = blocks
-            self.overlay.update_blocks(
-                blocks, show_original=self.cfg.show_original, mirror=self.mirrored
-            )
-            self._drawn_rects = list(self.overlay.last_boxes)
-            b0 = blocks[0]
-            log.info(
-                "desen: text_rect=%s cutie=%s ecran=%sx%s sursa=%s scara=%.3f",
-                b0.rect, self._drawn_rects[0] if self._drawn_rects else None,
-                self.overlay.width, self.overlay.height, self.source.kind,
-                self.cfg.process_scale,
-            )
+    def _clear_overlay_blocks(self) -> None:
+        """Sterge si din model, si din canvas, ca fallback-ul sa nu le reinvie."""
+        self._last_blocks = []
+        self._last_blocks_ts = 0.0
+        self._last_draw_ts = 0.0
+        self._drawn_rects = []
+        self.overlay.clear()
+        if self.overlay.visible:
+            self.overlay.show(False)
+
+    def _apply_blocks_if_current(self, expected: list[Block], blocks: list[Block]) -> None:
+        """Evita ca un callback OCR intarziat sa stearga o traducere mai noua."""
+        if self._last_blocks == expected:
+            self._apply_blocks(blocks)
+
+    def _reconcile_blocks_with_ocr(self, groups) -> None:
+        """Elimina traducerile care nu mai corespund sursei detectate acum."""
+        if not groups or not self._last_blocks:
+            return
+        previous = list(self._last_blocks)
+        retained = matching_source_blocks(previous, groups)
+        if len(retained) == len(previous):
+            # Reinnoim doar daca OCR-ul a recunoscut in continuare sursa acestei
+            # traduceri; textul unrelated nu o poate tine agatata pe ecran.
             self._last_blocks_ts = time.time()
-            if not self.overlay.visible:
-                self.overlay.show(True)
-        else:
-            # ecran fara text: nu stergem imediat; lasam sa expire natural
-            pass
+            return
+        try:
+            self.root.after(0, self._apply_blocks_if_current, previous, retained)
+        except (RuntimeError, tk.TclError):
+            pass  # fereastra s-a inchis
+
+    def _apply_blocks(self, blocks: list[Block]) -> None:
+        if not blocks:
+            self._clear_overlay_blocks()
+            return
+
+        now = time.time()
+        if self._same_scene(blocks):
+            if now - self._last_blocks_ts > 6.0:
+                # nu mai e "acelasi cadru": e o linie muribunda tinuta artificial
+                self._clear_overlay_blocks()
+                return
+            self._last_blocks_ts = now  # doar reinnoim "prospetimea"
+            # reimprospatam desenul la fiecare ~6s (jocul poate sterge suprapunerea)
+            if self.overlay.visible and now - self._last_draw_ts > 6.0:
+                self.overlay.force_redraw(show_original=self.cfg.show_original)
+                self._last_draw_ts = now
+            return
+        self._last_draw_ts = now
+        # daca mascarea ne-a furat numele vorbitorului, il luam din cadrul anterior
+        prev = {b.translation: b.speaker for b in self._last_blocks if b.speaker}
+        for b in blocks:
+            if not b.speaker:
+                b.speaker = prev.get(b.translation, "")
+        self._last_blocks = blocks
+        self.overlay.update_blocks(
+            blocks, show_original=self.cfg.show_original, mirror=self.mirrored
+        )
+        self._drawn_rects = list(self.overlay.last_boxes)
+        b0 = blocks[0]
+        log.info(
+            "desen: text_rect=%s cutie=%s ecran=%sx%s sursa=%s scara=%.3f",
+            b0.rect, self._drawn_rects[0] if self._drawn_rects else None,
+            self.overlay.width, self.overlay.height, self.source.kind,
+            self.cfg.process_scale,
+        )
+        self._last_blocks_ts = time.time()
+        if not self.overlay.visible:
+            self.overlay.show(True)
 
     def _check_translation(self) -> None:
         """La pornire verificam daca traducerea chiar merge; scriem in fereastra."""
@@ -824,13 +866,16 @@ class RoSubsApp:
                 self.status_var.set("Traducere pe ecran · aștept rând nou")
             else:
                 self.status_var.set("Nu văd text pe ecran (verifică sursa/zona)")
-        # auto-vindecare: traducerea exista, dar nu s-a ajuns la desen -> desenam
+        # Daca fallback-ul captureaza propria masca, OCR-ul nu poate sti inca
+        # daca dialogul sursa a disparut; pastram atunci un timeout mai lung.
+        empty_grace = 3.0 if (
+            self.overlay.visible and self._drawn_rects and not self.overlay.capture_excluded
+        ) else self._empty_text.grace
+        if self._last_blocks and self._empty_text.expired(grace=empty_grace):
+            self._clear_overlay_blocks()
+        # auto-vindecare numai pentru continutul local inca valid
         self._draw_fallback()
         fresh = bool(self._last_blocks) and (time.time() - self._last_blocks_ts) < 12.0
-        if self._no_text_rounds >= 8:  # ~4s fara niciun text: dialogul s-a terminat
-            self._last_blocks = []
-            self._drawn_rects = []
-            fresh = False
         visible_now = fresh and not self.paused
         if visible_now and not self.overlay.visible:
             self.overlay.show(True)
@@ -917,14 +962,11 @@ class RoSubsApp:
                 # in coordonate de ecran, ca overlay-ul sa deseneze exact peste text
                 self._to_screen_coords(groups_all)
                 groups_all = self._drop_own_window(groups_all)
+                self._empty_text.observe(bool(groups_all))
                 if groups_all:
                     self._last_groups_seen = len(groups_all)
                     self._last_group_ts = time.time()
-                    # In-place este exclus din captura pe Windows modern, deci
-                    # OCR-ul vede textul-sursa de sub panou. Reinnoim durata
-                    # overlay-ului cat timp replica originala exista pe ecran.
-                    if self.cfg.panel_mode == "in-place" and self._last_blocks:
-                        self._last_blocks_ts = time.time()
+                    self._reconcile_blocks_with_ocr(groups_all)
                 # jocul scrie litera cu litera: nu traducem randul pana nu e gata
                 # daca totusi nu s-a afisat nimic de mult timp, traducem imediat
                 asteptare = self.stabilizer.settle
@@ -938,14 +980,11 @@ class RoSubsApp:
                     log.exception("stabilizator: eroare, traducem tot")
                     groups, pe_ecran = groups_all, 0
                 if pe_ecran and not groups:
-                    # textul inca se scrie; pastram traducerea anterioara pe ecran
+                    # Pastram traducerea numai daca OCR-ul a recunoscut acelasi
+                    # text-sursa; o replica noua e stearsa de _reconcile_blocks.
                     self.status_var_async("Se scrie textul… (astept randul complet)")
-                    self._no_text_rounds = 0
-                    self._last_blocks_ts = time.time()  # tinem traducerea veche pe ecran
                     time.sleep(0.12)
                     continue
-                # daca nu a mai ramas nimic (dialogul a disparut), marcam asta
-                self._no_text_rounds = 0 if groups else self._no_text_rounds + 1
                 self.async_tr.submit(groups, signature=(frame.shape[1], frame.shape[0], self.source.kind))
                 if groups:
                     self._idle_rounds = 0

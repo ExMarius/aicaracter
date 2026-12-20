@@ -361,6 +361,90 @@ def _same_slot(a: tuple, b: tuple) -> bool:
     return abs((ax1 + ax2) // 2 - (bx1 + bx2) // 2) < 260
 
 
+def _source_key(text: str) -> str:
+    """Normalizeaza textul sursa pentru comparatii intre cadre OCR."""
+    return " ".join(re.findall(r"[^\W_]+", (text or "").casefold()))
+
+
+def same_source_text(previous: str, current: str) -> bool:
+    """Aceeasi replica, inclusiv prefixele produse cat timp jocul tasteaza.
+
+    Un text nou, fara legatura, nu trebuie sa mentina vizibila traducerea
+    replicii anterioare pana cand traducerea noua termina de venit.
+    """
+    old, new = _source_key(previous), _source_key(current)
+    if not old or not new:
+        return False
+    if old == new:
+        return True
+
+    shorter, longer = sorted((old, new), key=len)
+    # Un text care e un prefix complet, punctuat, al replicii vechi e probabil
+    # o replica noua scurta, nu un cadru intermediar de typewriter.
+    if len(new) < len(old) and old.startswith(new) and looks_complete(current):
+        return False
+    # Randul se poate extinde sau OCR-ul poate vedea temporar doar un prefix.
+    if len(shorter) >= 3 and longer.startswith(shorter):
+        return True
+    # Toleram mici erori OCR, dar doar dupa ce exista suficient text pentru
+    # a deosebi o varianta a aceleiasi replici de un inceput comun scurt.
+    if len(shorter) >= 8 and similarity(old, new) >= 0.82:
+        return True
+    if len(shorter) >= 6:
+        prefix = longer[: len(shorter)]
+        return similarity(shorter, prefix) >= 0.82
+    return False
+
+
+def matching_source_blocks(blocks: list[Block], groups) -> list[Block]:
+    """Pastram doar traducerile al caror text-sursa inca apare in acelasi slot."""
+    if not blocks or not groups:
+        return []
+
+    retained: list[Block] = []
+    used_groups: set[int] = set()
+    for block in blocks:
+        old_rect = block.source_rect or block.rect
+        for i, group in enumerate(groups):
+            if i in used_groups or not same_source_text(block.original, group.text):
+                continue
+            new_rect = getattr(group, "source_rect", None) or group.bbox
+            if (old_rect is None) != (new_rect is None):
+                continue
+            if old_rect is not None and not _same_slot(old_rect, new_rect):
+                continue
+            retained.append(block)
+            used_groups.add(i)
+            break
+    return retained
+
+
+class EmptyTextDebounce:
+    """Nu sterge subtitrarea la o singura ratare OCR; expireaza dupa o pauza scurta."""
+
+    def __init__(self, grace: float = 1.0):
+        self.grace = max(0.0, float(grace))
+        self._empty_since: float | None = None
+
+    def observe(self, text_present: bool, now: float | None = None) -> bool:
+        """Inregistreaza un cadru si intoarce True daca lipsa textului a expirat."""
+        now = time.monotonic() if now is None else now
+        if text_present:
+            self._empty_since = None
+            return False
+        if self._empty_since is None:
+            self._empty_since = now
+        return self.expired(now)
+
+    def expired(self, now: float | None = None, grace: float | None = None) -> bool:
+        """Indica daca textul lipseste continuu cel putin `grace` secunde."""
+        if self._empty_since is None:
+            return False
+        now = time.monotonic() if now is None else now
+        threshold = self.grace if grace is None else max(0.0, float(grace))
+        return now - self._empty_since >= threshold
+
+
 class LineStabilizer:
     """Nu lasa traducerea sa apara pana cand randul original nu e COMPLET.
 
@@ -473,6 +557,9 @@ class AsyncTranslator:
                 return
             self.signature = signature
             self._last_key = key
+            # Cache-ul este doar pentru scena activa; nu-l lasa sa reactiveze
+            # traducerea veche in timp ce noul cadru se traduce sau e gol.
+            self._last_blocks = []
             self._queue = [(groups, key)]  # pastram doar cel mai recent cadru
             self._cv.notify()
 
@@ -481,8 +568,7 @@ class AsyncTranslator:
         with self._cv:
             if key != self._last_key or self._stop:
                 return
-            if blocks:
-                self._last_blocks = list(blocks)
+            self._last_blocks = list(blocks)
         self.on_blocks(list(blocks))
 
     def _translate_scene(self, groups: list[TextGroup], key: tuple) -> None:

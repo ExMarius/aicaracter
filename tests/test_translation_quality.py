@@ -193,7 +193,7 @@ def test_opaque_translation_uses_capture_exclusion_and_exact_mask_fallback():
     assert "self.last_boxes.append(rect)" in overlay
     assert "self._drawn_rects = list(self.overlay.last_boxes)" in app
     assert "self.overlay.capture_excluded" in app
-    assert 'self.cfg.panel_mode == "in-place" and self._last_blocks' in app
+    assert "self.overlay.visible and self._drawn_rects and not self.overlay.capture_excluded" in app
     assert "frame[y1:y2, x1:x2] = 0" in app
 
 
