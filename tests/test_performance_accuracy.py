@@ -9,8 +9,9 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from ro_subs.glossary import apply_glossary, postprocess, protect_terms, restore_terms
-from ro_subs.pipeline import Pipeline, TextGroup
+from ro_subs.pipeline import AsyncTranslator, Pipeline, TextGroup
 from ro_subs.translator import Translator
+from ro_subs.types import Block
 
 
 
@@ -220,3 +221,96 @@ def test_pipeline_protects_terms_only_once_per_new_group(monkeypatch):
         assert calls == 1
     finally:
         pipeline.close()
+
+
+def test_first_ready_translation_is_emitted_before_a_slow_peer():
+    fast = TextGroup(
+        [],
+        "This fast dialogue sentence has enough words for a network request.",
+        (10, 20, 500, 60),
+    )
+    slow = TextGroup(
+        [],
+        "This slow dialogue sentence has enough words for a network request.",
+        (10, 100, 500, 140),
+    )
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+    fast_emitted = threading.Event()
+    partials: list[list[Block]] = []
+
+    class DelayedTranslator:
+        def _cache_get(self, key):
+            return None
+
+        def translate(self, text):
+            if "slow" in text:
+                slow_started.set()
+                assert release_slow.wait(timeout=2)
+            return "RO: " + text
+
+    pipeline = Pipeline.__new__(Pipeline)
+    pipeline.translator = DelayedTranslator()
+    pipeline.max_groups = 2
+    pipeline.max_new_per_frame = 2
+    pipeline._executor = ThreadPoolExecutor(max_workers=2)
+
+    def on_partial(blocks):
+        partials.append(blocks)
+        if any(block.original == fast.text for block in blocks):
+            fast_emitted.set()
+
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        pending = caller.submit(pipeline.blocks_for, [slow, fast], on_partial)
+        try:
+            assert slow_started.wait(timeout=1)
+            assert fast_emitted.wait(timeout=1), "fast result waited behind the slow request"
+            assert len(partials[0]) == 1
+        finally:
+            release_slow.set()
+            pipeline.close()
+        assert len(pending.result(timeout=2)) == 2
+
+
+def test_new_scene_can_translate_while_previous_scene_is_slow():
+    old_started = threading.Event()
+    release_old = threading.Event()
+    old_finished = threading.Event()
+    new_started = threading.Event()
+    new_published = threading.Event()
+    shown: list[str] = []
+
+    class ScenePipeline:
+        def blocks_for(self, groups, on_partial=None):
+            if groups[0].text == "old scene":
+                old_started.set()
+                assert release_old.wait(timeout=3)
+                old_finished.set()
+                return [Block(translation="old", rect=(0, 0, 100, 20))]
+            new_started.set()
+            blocks = [Block(translation="new", rect=(0, 50, 100, 70))]
+            if on_partial:
+                on_partial(blocks)
+            return blocks
+
+    def on_blocks(blocks):
+        shown.extend(block.translation for block in blocks)
+        if "new" in shown:
+            new_published.set()
+
+    translator = AsyncTranslator(ScenePipeline(), on_blocks)
+    old = TextGroup([], "old scene", (0, 0, 100, 20))
+    new = TextGroup([], "new scene", (0, 50, 100, 70))
+    try:
+        translator.submit([old])
+        assert old_started.wait(timeout=1)
+        translator.submit([new])
+        assert new_started.wait(timeout=1), "latest scene queued behind a slow obsolete scene"
+        assert new_published.wait(timeout=1)
+        assert translator.last_blocks[0].translation == "new"
+    finally:
+        release_old.set()
+        assert old_finished.wait(timeout=1)
+        translator.stop()
+        translator._thread.join(timeout=1)
+        translator._scene_executor.shutdown(wait=True, cancel_futures=True)

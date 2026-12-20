@@ -190,6 +190,40 @@ def test_long_label_without_punctuation_appears_after_settle():
     assert st.filter([G(t, (100, 900, 600, 930))], now=2.6)[0]
 
 
+def test_short_spoken_line_with_speaker_is_not_a_label():
+    """Replica „I see” a lui Paimon nu este o etichetă UI."""
+    from ro_subs.ocr import OcrLine
+    from ro_subs.pipeline import LineStabilizer, Pipeline, build_screen_groups
+
+    lines = [
+        OcrLine("Paimon", 0.99, 800, 800, 900, 830),
+        OcrLine("I see", 0.99, 500, 838, 1000, 868),
+    ]
+    group = build_screen_groups(lines, frame_height=1080)[0]
+    assert group.speaker == "Paimon"
+    assert group.text == "I see"
+
+    stabilizer = LineStabilizer(settle=0.4)
+    assert stabilizer.filter([group], now=0.0)[0] == []
+    assert stabilizer.filter([group], now=0.41)[0] == [group]
+
+    class FakeTranslator:
+        def _cache_get(self, key):
+            return None
+
+        def translate(self, text):
+            return "Înțeleg."
+
+    pipeline = Pipeline(FakeTranslator())
+    try:
+        blocks = pipeline.blocks_for([group])
+    finally:
+        pipeline.close()
+    assert len(blocks) == 1
+    assert blocks[0].translation == "Înțeleg."
+    assert not blocks[0].badge
+
+
 def test_pipeline_produces_blocks_with_stabilizer(monkeypatch):
     """Integrare completa: OCR -> grupuri -> stabilizator -> blocuri traduse.
 

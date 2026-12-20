@@ -5,3 +5,6 @@ out/
 .pytest_cache/
 preview_out/
 selftest-report.txt
+build/
+dist/
+*.spec

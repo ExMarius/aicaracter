@@ -6,7 +6,8 @@ import logging
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 import numpy as np
@@ -156,78 +157,94 @@ class Pipeline:
             source_rect=grp.source_rect or grp.bbox,
         )
 
-    def blocks_for(self, groups: list[TextGroup]) -> list[Block]:
-        """Traduce grupurile; ce e deja in cache nu mai pleaca la server.
+    def blocks_for(
+        self,
+        groups: list[TextGroup],
+        on_partial: Callable[[list[Block]], None] | None = None,
+    ) -> list[Block]:
+        """Pregătește blocuri și publică incremental răspunsurile gata.
 
-        Textele noi sunt trimise in paralel, astfel incat sa nu asteptam
-        raspunsurile de retea unul cate unul. Pentru stabilitate, traducem cel
-        mult `max_new_per_frame` texte noi pe ciclu; restul apar la urmatorul
-        ciclu (sau instant, din cache).
+        Cache-hit-urile și etichetele pot apărea imediat. Cererile noi rulează
+        în paralel, iar primul rezultat se afișează fără să aștepte traducerea
+        cea mai lentă din același cadru. Fără ``on_partial``, comportamentul
+        rămâne sincron și întoarce lista completă ca înainte.
         """
-        # 1) Etichetele si cache hit-urile sunt instant. Deduplicam si textul
-        # nou din acelasi cadru: doua copii identice fac o singura cerere.
         plan: list[tuple[TextGroup, str | None, str | None]] = []
         to_translate: dict[str, tuple[TextGroup, str, dict[str, str]]] = {}
         key_for = getattr(self.translator, "cache_key_for", None)
         new_count = 0
         for grp in groups[: self.max_groups]:
-            if is_label(grp.text):
-                plan.append((grp, grp.text, None))  # badge, fără cerere
+            if _is_label_group(grp):
+                plan.append((grp, grp.text, None))
                 continue
             protected, mapping = protect_terms(grp.text)
             key = key_for(protected) if callable(key_for) else cache_key(protected)
             cached = self.translator._cache_get(key)
             if cached is not None:
-                # Cache-ul păstrează răspunsul brut pentru textul protejat;
-                # restaurăm numele și aceleași corecții ca după o cerere nouă.
                 plan.append((grp, postprocess(restore_terms(cached, mapping)), None))
                 continue
             if key not in to_translate:
                 if new_count >= self.max_new_per_frame:
-                    # Sărim doar peste grupul nou în plus; etichetele/cache-hit-urile
-                    # care vin după el sunt totuși afișate în cadrul acesta.
+                    # Cache-hit-urile și etichetele de mai jos rămân eligibile.
                     continue
                 to_translate[key] = (grp, protected, mapping)
                 new_count += 1
             plan.append((grp, None, key))
 
-        # 2) textele noi, în paralel, cu tokenii deja calculați o singură dată.
+        def assemble(results: dict[str, str]) -> list[Block]:
+            blocks: list[Block] = []
+            for grp, translation, key in plan:
+                if translation is None:
+                    translation = results.get(key, "")
+                if not translation:
+                    continue
+                blocks.append(
+                    Block(
+                        speaker=grp.speaker,
+                        original=grp.text,
+                        translation=translation,
+                        choice=grp.choice,
+                        y=grp.bbox[1],
+                        rect=grp.bbox,
+                        speaker_rect=grp.speaker_rect,
+                        source_rect=grp.source_rect or grp.bbox,
+                        badge=_is_label_group(grp),
+                    )
+                )
+            return blocks
+
         results: dict[str, str] = {}
         if to_translate:
-            futs = {
+            futures = {
                 self._executor.submit(
                     self._translate_prepared, grp.text, protected, mapping
                 ): key
                 for key, (grp, protected, mapping) in to_translate.items()
             }
-            for fut, key in futs.items():
+
+            def emit_partial() -> None:
+                if on_partial is None:
+                    return
+                blocks = assemble(results)
+                if blocks:
+                    try:
+                        on_partial(blocks)
+                    except Exception:  # noqa: BLE001 - UI-ul nu trebuie să oprească traducerea
+                        log.debug("callback de traducere parțială eșuat", exc_info=True)
+
+            # Nu ținem ascunse etichetele sau traducerile deja din cache în timp
+            # ce așteptăm primul răspuns online.
+            emit_partial()
+            for future in as_completed(futures):
+                key = futures[future]
                 try:
-                    results[key] = fut.result()
-                except Exception:  # noqa: BLE001 - un text ratat nu strica restul
+                    results[key] = future.result()
+                except Exception:  # noqa: BLE001 - un grup ratat nu strică restul
                     log.warning("traducere eșuată pentru un grup", exc_info=True)
                     results[key] = to_translate[key][0].text
+                emit_partial()
 
-        # 3) asamblam in ordinea originala
-        blocks: list[Block] = []
-        for grp, tr, key in plan:
-            if tr is None:
-                tr = results.get(key, grp.text)
-            if not tr:
-                continue
-            blocks.append(
-                Block(
-                    speaker=grp.speaker,
-                    original=grp.text,
-                    translation=tr,
-                    choice=grp.choice,
-                    y=grp.bbox[1],
-                    rect=grp.bbox,
-                    speaker_rect=grp.speaker_rect,
-                    source_rect=grp.source_rect or grp.bbox,
-                    badge=is_label(grp.text),
-                )
-            )
-        return blocks
+        return assemble(results)
 
     def close(self) -> None:
         """Opreste worker-ele cand se inchide aplicatia."""
@@ -287,7 +304,7 @@ def build_screen_groups(
     # pastram blocurile mari, dar si numele scurte de deasupra NPC-urilor
     keep = out[:max_blocks]
     for grp in out[max_blocks:]:
-        if is_label(grp.text) and len(keep) < max_blocks + 6:
+        if _is_label_group(grp) and len(keep) < max_blocks + 6:
             keep.append(grp)
     return keep
 
@@ -322,6 +339,15 @@ def is_label(text: str) -> bool:
     return len(t.split()) <= 4
 
 
+def _is_label_group(group) -> bool:
+    """Un corp scurt cu vorbitor/flag de alegere este dialog, nu eticheta UI."""
+    return (
+        is_label(group.text)
+        and not getattr(group, "speaker", "")
+        and not getattr(group, "choice", False)
+    )
+
+
 def _same_slot(a: tuple, b: tuple) -> bool:
     """Sunt doua dreptunghiuri acelasi 'rand de text'? (textul creste in timp)"""
     ax1, ay1, ax2, ay2 = a
@@ -342,10 +368,9 @@ class LineStabilizer:
     cutia romaneasca se umple treptat si se retraduce de zeci de ori (palpaie).
     Asa ca:
       - randul e gata imediat daca se termina cu punct/semn de punctuatie;
-      - numele scurte (deasupra NPC-urilor: "Anastasya", "Paimon") sunt gata
-        imediat - nu au cum sa fie "scrise litera cu litera" si sunt cerute des;
-      - daca textul s-a oprit din schimbat 0.7s, e gata (jocul a terminat de scris);
-      - oricum, nimic nu asteapta mai mult de 1.2s.
+      - etichetele scurte fara vorbitor atasat sunt gata imediat;
+      - o replica scurta cu numele vorbitorului atasat ramane in regimul de dialog;
+      - altfel, asteptam intervalul `settle` dupa ultima schimbare.
     """
 
     def __init__(self, settle: float = 0.4, hard_limit: float = 0.9):
@@ -381,7 +406,7 @@ class LineStabilizer:
             # gata imediat daca: are punct final / e nume scurt / nu s-a mai
             # schimbat 0.8s (jocul a terminat de scris) / a trecut limita dura
             still = now - e["since"]
-            if looks_complete(grp.text) or is_label(grp.text) or still >= self.settle:
+            if looks_complete(grp.text) or _is_label_group(grp) or still >= self.settle:
                 ready.append(grp)
             elif still >= self.hard_limit:
                 log.debug("text fara punct, tradus dupa limita: %r", grp.text[:40])
@@ -406,6 +431,13 @@ class AsyncTranslator:
         self._last_key: tuple = ()
         self._last_blocks: list[Block] = []
         self.signature: tuple = ()
+        # O scenă veche lentă nu trebuie să blocheze complet replica nouă.
+        # Ținem cel mult două cadre în lucru și abandonăm cadrele încă neîncepute.
+        self._max_scenes = 2
+        self._scene_executor = ThreadPoolExecutor(
+            max_workers=self._max_scenes, thread_name_prefix="rosubs-scenes"
+        )
+        self._scene_futures: set[Future] = set()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="translator")
         self._thread.start()
 
@@ -444,31 +476,66 @@ class AsyncTranslator:
             self._queue = [(groups, key)]  # pastram doar cel mai recent cadru
             self._cv.notify()
 
+    def _publish(self, key: tuple, blocks: list[Block]) -> None:
+        """Afișează doar progresul scenei celei mai noi."""
+        with self._cv:
+            if key != self._last_key or self._stop:
+                return
+            if blocks:
+                self._last_blocks = list(blocks)
+        self.on_blocks(list(blocks))
+
+    def _translate_scene(self, groups: list[TextGroup], key: tuple) -> None:
+        try:
+            blocks = self.pipeline.blocks_for(
+                groups, on_partial=lambda partial: self._publish(key, partial)
+            )
+            self._publish(key, blocks)
+        except Exception:  # noqa: BLE001 - o scenă defectă nu omoară worker-ul
+            log.warning("traducerea scenei a eșuat", exc_info=True)
+
+    def _scene_done(self, future: Future) -> None:
+        with self._cv:
+            self._scene_futures.discard(future)
+            self._cv.notify_all()
+        if not future.cancelled():
+            error = future.exception()
+            if error:
+                log.warning("worker de scenă eșuat: %s", error, exc_info=error)
+
     def _loop(self) -> None:
         while True:
             with self._cv:
-                while not self._queue and not self._stop:
+                # Un cadru nou face inutile sarcinile care încă n-au pornit.
+                for future in tuple(self._scene_futures):
+                    if not future.running() and future.cancel():
+                        self._scene_futures.discard(future)
+                while not self._stop and (
+                    not self._queue or len(self._scene_futures) >= self._max_scenes
+                ):
                     self._cv.wait(timeout=0.5)
+                    for future in tuple(self._scene_futures):
+                        if not future.running() and future.cancel():
+                            self._scene_futures.discard(future)
                 if self._stop:
                     return
-                groups, key = self._queue.pop(0)
-                self._queue = []
-            blocks = self.pipeline.blocks_for(groups)
-            with self._cv:
-                if key != self._last_key or self._stop:
-                    continue  # un cadru mai nou a sosit; nu afisam rezultat invechit
-                if blocks:
-                    self._last_blocks = blocks
-            self.on_blocks(blocks)
+                groups, key = self._queue[-1]
+                self._queue.clear()
+                future = self._scene_executor.submit(self._translate_scene, groups, key)
+                self._scene_futures.add(future)
+                future.add_done_callback(self._scene_done)
 
     @property
     def last_blocks(self) -> list[Block]:
-        return list(self._last_blocks)
+        with self._cv:
+            return list(self._last_blocks)
 
     def stop(self) -> None:
         with self._cv:
             self._stop = True
+            self._queue.clear()
             self._cv.notify_all()
+        self._scene_executor.shutdown(wait=False, cancel_futures=True)
 
 
 def same_scene(
